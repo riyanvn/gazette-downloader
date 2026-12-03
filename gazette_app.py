@@ -85,7 +85,7 @@ class Job:
     def __init__(self, states: List[Dict[str, str]], date_from: str, date_to: str, include_all: bool, out_dir: Path):
         self.id = secrets.token_hex(6)
         self.date_from, self.date_to, self.include_all, self.out_dir = date_from, date_to, include_all, out_dir
-        self.states = [{"key": s["key"], "name": s["name"], "status": "waiting", "files": 0, "failed": 0, "check": ""} for s in states]
+        self.states = [{"key": s["key"], "name": s["name"], "status": "waiting", "files": 0, "failed": 0, "check": "", "activity": ""} for s in states]
         self.log: collections.deque = collections.deque(maxlen=4000)
         self.log_start = 0  # line number of log[0]
         self.status = "running"
@@ -130,6 +130,9 @@ class Job:
                 assert self.proc.stdout is not None
                 for line in self.proc.stdout:
                     self.add_log(line)
+                    act = activity_text(line)
+                    if act:
+                        st["activity"] = act
                     if OK_LINE.search(line):
                         st["files"] += 1
                     elif FAIL_LINE.search(line):
@@ -160,6 +163,25 @@ class Job:
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows: no black window per state
 
 
+FILE_NAME = re.compile(r"\]\s+(\S+\.pdf)", re.I)
+STEP_LINE = re.compile(r"^\s*\[(?:[A-Z][\w &.-]*)\]\s+(.+)$")
+
+
+def activity_text(line: str) -> str:
+    """A short, plain description of what the scraper is doing, shown under the state's name."""
+    if OK_LINE.search(line):
+        m = FILE_NAME.search(line)
+        return f"Saved {m.group(1)}" if m else "Saving files"
+    if "[STAGE 1]" in line:
+        return "Connecting to the gazette website"
+    if "[STAGE 4]" in line or "Searching" in line:
+        return "Looking for gazettes in your dates"
+    m = STEP_LINE.match(line)
+    if m and ("listed" in line or "found" in line.lower()):
+        return m.group(1).strip()[:90]
+    return ""
+
+
 def scraper_command() -> List[str]:
     if FROZEN:  # the app file itself runs the bundled scraper when given --run-scraper
         return [sys.executable, "--run-scraper"]
@@ -167,6 +189,16 @@ def scraper_command() -> List[str]:
 
 
 def run_scraper(args: List[str]) -> None:
+    # The packaged app ignores PYTHONUNBUFFERED / PYTHONIOENCODING, so set both here: without this the
+    # page sees no progress until a state finishes, and Windows fails on the scraper's non-ASCII output.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # type: ignore[union-attr]
+        except Exception:
+            pass
+    if args == ["--print-check"]:  # used by --self-test: proves live, non-ASCII output reaches the app
+        print("print-check \u2022 \u20b9 ok")
+        return
     sys.argv = [str(SCRAPER)] + args
     import runpy
     runpy.run_path(str(SCRAPER), run_name="__main__")
@@ -344,6 +376,9 @@ PAGE = r"""<!DOCTYPE html>
   .chip.error, .chip.stopped { background:#fbe9e7; color:var(--bad); }
   .bar { height:6px; background:#eef0f4; border-radius:6px; overflow:hidden; margin:10px 0 14px; }
   .bar div { height:100%; width:0; background:var(--accent); transition:width .4s; }
+  .bar.busy { background:repeating-linear-gradient(90deg,#eef0f4 0 14px,#dfe5f1 14px 28px); background-size:56px 100%; animation:slide 1.2s linear infinite; }
+  @keyframes slide { to { background-position:56px 0; } }
+  .hint.act { margin:3px 0 0; color:var(--muted); font-size:13px; word-break:break-all; }
   pre { background:#11151c; color:#d7dde8; padding:12px; border-radius:8px; max-height:320px; overflow:auto; font-size:12px; white-space:pre-wrap; display:none; }
   .summary { font-weight:600; }
   footer { color:var(--muted); font-size:12px; margin-top:24px; }
@@ -420,6 +455,7 @@ PAGE = r"""<!DOCTYPE html>
 const TOKEN = "__TOKEN__";
 const DEFAULT_OUT = __DEFAULT_OUT__;
 const $ = s => document.querySelector(s);
+const esc = t => String(t).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"})[c]);
 const api = (path, opts={}) => fetch(path, {...opts, headers:{"X-Token":TOKEN, "Content-Type":"application/json"}}).then(r => r.json().then(j => ({ok:r.ok, ...j})));
 let STATES = [], logNext = 0, timer = null;
 
@@ -455,16 +491,19 @@ function poll(){
     const rows = j.states.map(s => {
       const label = {waiting:"Waiting", running:"Downloading", done:"Done", error:"Problem", stopped:"Stopped", skipped:"Skipped"}[s.status] || s.status;
       const check = s.check === "incomplete" ? " · some files missing, see details" : (s.check === "complete" ? " · checked against the official list" : "");
-      return `<tr><td>${s.name}</td><td><span class="chip ${s.status}">${label}</span><span class="hint">${check}</span></td><td class="num">${s.files} file${s.files===1?"":"s"}</td></tr>`;
+      const act = s.status === "running" && s.activity ? `<div class="hint act">${esc(s.activity)}</div>` : "";
+      return `<tr><td>${s.name}</td><td><span class="chip ${s.status}">${label}</span><span class="hint">${check}</span>${act}</td><td class="num">${s.files} file${s.files===1?"":"s"}</td></tr>`;
     }).join("");
     $("#ptable").innerHTML = rows;
     const finished = j.states.filter(s => ["done","error","stopped","skipped"].includes(s.status)).length;
-    $("#barfill").style.width = (100 * finished / j.states.length) + "%";
+    const running = j.states.some(s => s.status === "running");
+    $("#barfill").style.width = Math.max(100 * finished / j.states.length, running ? 4 : 0) + "%";
+    $("#barfill").parentNode.classList.toggle("busy", j.status === "running");
     const total = j.states.reduce((a, s) => a + s.files, 0);
     if (j.log.length){ const pre = $("#log"); pre.textContent += j.log.join("\n") + "\n"; pre.scrollTop = pre.scrollHeight; }
     logNext = j.next;
     if (j.status === "running"){
-      $("#ptitle").textContent = `Downloading: state ${Math.min(finished + 1, j.states.length)} of ${j.states.length} · ${total} files so far`;
+      $("#ptitle").textContent = `Working on state ${Math.min(finished + 1, j.states.length)} of ${j.states.length} · ${total} file${total===1?"":"s"} saved so far`;
       timer = setTimeout(poll, 1200);
     } else {
       $("#ptitle").textContent = (j.status === "stopped" ? "Stopped. " : "Finished. ") + `${total} files saved to ${j.out_dir}`;
@@ -542,7 +581,11 @@ def self_test() -> int:
     print(f"{len(states)} states loaded")
     r = subprocess.run(scraper_command() + ["--help"], capture_output=True, text=True, encoding="utf-8",
                        errors="replace", creationflags=NO_WINDOW, timeout=300)
-    ok = r.returncode == 0 and "--from-date" in r.stdout and len(states) >= 30
+    p = subprocess.run(scraper_command() + ["--print-check"], capture_output=True, encoding="utf-8",
+                       errors="strict", creationflags=NO_WINDOW, timeout=120)
+    print("print check:", p.returncode, p.stdout.strip(), p.stderr[-500:])
+    ok = (r.returncode == 0 and "--from-date" in r.stdout and len(states) >= 30
+          and p.returncode == 0 and "print-check \u2022 \u20b9 ok" in p.stdout)
     print(r.stdout[-400:], r.stderr[-2000:])
     print("SELF-TEST", "PASS" if ok else "FAIL")
     return 0 if ok else 1
