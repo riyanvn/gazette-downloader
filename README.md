@@ -1,6 +1,6 @@
 # Gazette Downloader
 
-Downloads official State and Union Territory e-Gazette PDFs to your own computer. Built for the Annual Survey of State Laws (ASSL) project, NALSAR University of Law.
+Downloads official State and Union Territory e-Gazette PDFs to your own computer. 
 
 **To use it, go to the download page:** https://riyanvn.github.io/gazette-downloader/
 
