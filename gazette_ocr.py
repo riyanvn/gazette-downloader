@@ -47,6 +47,9 @@ MARK = "/GazetteDownloaderOCR"   # written to the PDF's info dictionary once pro
 DPI = 300
 MAX_SIDE_PX = 5000                # cap for very large pages, keeps memory and time in check
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# pdfium (the PDF renderer) is not thread-safe: every call into it goes through this lock. Only the
+# Tesseract runs, which are separate programs and take most of the time, happen in parallel.
+PDFIUM = threading.RLock()
 
 # Tesseract languages per state: the state's own language first, then English.
 STATE_LANGS: Dict[str, str] = {
@@ -188,6 +191,11 @@ def page_problem(text: str, langs: str) -> str:
 
 
 def pages_needing_ocr(path: Path, langs: str) -> Tuple[List[Tuple[int, str]], int]:
+    with PDFIUM:
+        return _pages_needing_ocr(path, langs)
+
+
+def _pages_needing_ocr(path: Path, langs: str) -> Tuple[List[Tuple[int, str]], int]:
     pdf = pdfium.PdfDocument(str(path))
     try:
         out = []
@@ -216,6 +224,11 @@ def already_done(path: Path) -> bool:
 # OCR one page into a text-only PDF page
 # ---------------------------------------------------------------------------
 def _render_pgm(path: Path, index: int, out: Path) -> None:
+    with PDFIUM:
+        _render_pgm_locked(path, index, out)
+
+
+def _render_pgm_locked(path: Path, index: int, out: Path) -> None:
     pdf = pdfium.PdfDocument(str(path))
     try:
         page = pdf[index]
