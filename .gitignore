@@ -4,3 +4,5 @@ build/
 dist/
 .venv/
 *.spec.bak
+build_cfg/eng.traineddata
+build_cfg/tesseract_bundle.zip

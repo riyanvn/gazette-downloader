@@ -69,6 +69,10 @@ jobs:
           (cd tess_stage && zip -qr ../build_cfg/tesseract_bundle.zip tesseract)
           ls -la build_cfg/tesseract_bundle.zip
 
+      - name: Get the English OCR model (built into the app)
+        shell: bash
+        run: curl -sSfL -o build_cfg/eng.traineddata https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata
+
       - name: Make a scanned test page
         run: |
           python -c "from PIL import Image, ImageDraw, ImageFont; im=Image.new('L',(2480,3508),255); d=ImageDraw.Draw(im); f=ImageFont.load_default(size=90); [d.text((200,300+i*200),t,fill=0,font=f) for i,t in enumerate(['THE TEST GAZETTE','NOTIFICATION','No. 42 of 2025'])]; im.save('scan_test.pdf',resolution=300)"

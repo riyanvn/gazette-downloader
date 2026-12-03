@@ -41,7 +41,8 @@ import pypdfium2 as pdfium
 
 CACHE = Path.home() / ".gazette_downloader"
 TESSDATA = Path(os.environ.get("GAZETTE_TESSDATA", CACHE / "tessdata"))
-MODEL_URL = "https://github.com/tesseract-ocr/tessdata_best/raw/main/{lang}.traineddata"
+# "fast" models: about five times quicker than tessdata_best, and close to it on printed English.
+MODEL_URL = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/{lang}.traineddata"
 FONT_URL = "https://github.com/tesseract-ocr/tessdata/raw/main/pdf.ttf"  # Tesseract's invisible font
 MARK = "/GazetteDownloaderOCR"   # written to the PDF's info dictionary once processed
 DPI = 300
@@ -148,6 +149,10 @@ def ensure_langs(langs: str, log: Log = print, tess: Optional[str] = None) -> bo
         dest = TESSDATA / f"{lang}.traineddata"
         if dest.exists() and dest.stat().st_size > 100_000:
             continue
+        bundled = _bundle_dir() / f"{lang}.traineddata"  # the app ships the English model
+        if bundled.exists():
+            shutil.copyfile(bundled, dest)
+            continue
         log(f"[OCR] Downloading the {lang} language model (one time only) ...")
         try:
             tmp = dest.with_suffix(".part")
@@ -173,10 +178,12 @@ def _urlopen(req: urllib.request.Request):
 # ---------------------------------------------------------------------------
 # Which pages need OCR
 # ---------------------------------------------------------------------------
-def page_problem(text: str, langs: str) -> str:
+def page_problem(text: str, langs: str, scanned_only: bool = False) -> str:
     """'' if the page's existing text is usable, otherwise a short reason."""
     if len(re.sub(r"\s", "", text)) < 25:
         return "no text"
+    if scanned_only:
+        return ""
     main = langs.split("+")[0]
     toks = re.findall(r"[A-Za-z]{2,}", text)
     en_ratio = sum(t.lower() in COMMON_EN for t in toks) / max(len(toks), 1)
@@ -190,19 +197,19 @@ def page_problem(text: str, langs: str) -> str:
     return ""
 
 
-def pages_needing_ocr(path: Path, langs: str) -> Tuple[List[Tuple[int, str]], int]:
+def pages_needing_ocr(path: Path, langs: str, scanned_only: bool = False) -> Tuple[List[Tuple[int, str]], int]:
     with PDFIUM:
-        return _pages_needing_ocr(path, langs)
+        return _pages_needing_ocr(path, langs, scanned_only)
 
 
-def _pages_needing_ocr(path: Path, langs: str) -> Tuple[List[Tuple[int, str]], int]:
+def _pages_needing_ocr(path: Path, langs: str, scanned_only: bool = False) -> Tuple[List[Tuple[int, str]], int]:
     pdf = pdfium.PdfDocument(str(path))
     try:
         out = []
         for i in range(len(pdf)):
             page = pdf[i]
             tp = page.get_textpage()
-            reason = page_problem(tp.get_text_range(), langs)
+            reason = page_problem(tp.get_text_range(), langs, scanned_only)
             tp.close()
             page.close()
             if reason:
@@ -246,13 +253,21 @@ def _render_pgm_locked(path: Path, index: int, out: Path) -> None:
         pdf.close()
 
 
+def looks_english(text: str) -> bool:
+    """True if OCR output reads as English. A Hindi or Odia page read with the English model comes out as
+    letter salad ('Wietenit A Wenltste DAH'), which has almost none of the common English words."""
+    toks = [t.lower() for t in re.findall(r"[A-Za-z]{2,}", text)]
+    hits = sum(t in COMMON_EN for t in toks)
+    return hits >= 3 and hits / max(len(toks), 1) >= 0.04
+
+
 def _ocr_page(tess: str, path: Path, index: int, langs: str, work: Path) -> Optional[Path]:
     img = work / f"p{index}.pgm"
     base = work / f"p{index}"
     _render_pgm(path, index, img)
     env = dict(os.environ, TESSDATA_PREFIX=str(TESSDATA), OMP_THREAD_LIMIT="1")
     r = subprocess.run([tess, str(img), str(base), "-l", langs, "--dpi", str(DPI), "-c", "tessedit_create_pdf=1",
-                        "-c", "tessedit_create_txt=0", "-c", "textonly_pdf=1"],
+                        "-c", "tessedit_create_txt=1", "-c", "textonly_pdf=1"],
                        capture_output=True, env=env, creationflags=NO_WINDOW, timeout=900)
     img.unlink(missing_ok=True)
     pdf = base.with_suffix(".pdf")
@@ -264,14 +279,15 @@ def _ocr_page(tess: str, path: Path, index: int, langs: str, work: Path) -> Opti
 # ---------------------------------------------------------------------------
 # One file
 # ---------------------------------------------------------------------------
-def ocr_file(path: Path, langs: str, tess: str, workers: int, log: Log = print) -> Dict[str, object]:
+def ocr_file(path: Path, langs: str, tess: str, workers: int, log: Log = print,
+             english_only: bool = False) -> Dict[str, object]:
     result: Dict[str, object] = {"file": str(path), "pages": 0, "ocr_pages": 0, "reason": "", "before": path.stat().st_size,
                                  "after": path.stat().st_size, "status": "skipped"}
     if already_done(path):
         result["status"] = "already done"
         return result
     try:
-        todo, n = pages_needing_ocr(path, langs)
+        todo, n = pages_needing_ocr(path, langs, scanned_only=english_only)
     except Exception as e:
         result["status"] = f"unreadable PDF: {type(e).__name__}"
         return result
@@ -292,8 +308,15 @@ def ocr_file(path: Path, langs: str, tess: str, workers: int, log: Log = print) 
                     layers[i] = f.result()
                 except Exception as e:
                     log(f"[OCR] {path.name} page {i + 1}: {e}")
+        failed_pages = len(todo) - len(layers)
+        if english_only:  # keep only pages that came out as English; other scripts read as letter salad
+            for i in list(layers):
+                txt = layers[i].with_suffix(".txt")
+                if not looks_english(txt.read_text(encoding="utf-8", errors="replace") if txt.exists() else ""):
+                    del layers[i]
+            result["skipped"] = len(todo) - failed_pages - len(layers)
         if not layers:
-            result["status"] = "failed"
+            result["status"] = "not english" if english_only and failed_pages < len(todo) else "failed"
             return result
         tmp_out = path.with_name(path.name + ".ocr-tmp")
         with pikepdf.open(path) as pdf:
@@ -330,10 +353,10 @@ def _share_fonts(pdf: pikepdf.Pdf, page: pikepdf.Page, cache: Dict[str, pikepdf.
 # Many files (what the app calls)
 # ---------------------------------------------------------------------------
 def ocr_files(files: Iterable[Path], langs: str, log: Log = print, index_csv: Optional[Path] = None,
-              stop: Optional[threading.Event] = None, progress: Optional[Callable[[int, int, int], None]] = None
-              ) -> Dict[str, int]:
+              stop: Optional[threading.Event] = None, progress: Optional[Callable[[int, int, int], None]] = None,
+              english_only: bool = False) -> Dict[str, int]:
     files = [Path(f) for f in files]
-    totals = {"files": len(files), "ocr_files": 0, "ocr_pages": 0, "failed": 0}
+    totals = {"files": len(files), "ocr_files": 0, "ocr_pages": 0, "failed": 0, "not_english": 0}
     if not files:
         return totals
     tess = find_tesseract(log)
@@ -349,7 +372,7 @@ def ocr_files(files: Iterable[Path], langs: str, log: Log = print, index_csv: Op
         if stop is not None and stop.is_set():
             break
         try:
-            r = ocr_file(f, langs, tess, workers, log)
+            r = ocr_file(f, langs, tess, workers, log, english_only=english_only)
         except Exception as e:
             r = {"file": str(f), "status": f"failed: {e}", "pages": 0, "ocr_pages": 0, "reason": "", "before": 0, "after": 0}
         if r["status"] == "done":
@@ -357,6 +380,9 @@ def ocr_files(files: Iterable[Path], langs: str, log: Log = print, index_csv: Op
             totals["ocr_pages"] += int(r["ocr_pages"])
             grow = (int(r["after"]) - int(r["before"])) / 1024
             log(f"[OCR OK] {f.name}: {r['ocr_pages']} page(s) made searchable (+{grow:.0f} KB)")
+        elif r["status"] == "not english":
+            totals["not_english"] += 1
+            log(f"[OCR SKIP] {f.name}: scanned pages are not in English, left as they are")
         elif str(r["status"]).startswith(("failed", "unreadable")):
             totals["failed"] += 1
             log(f"[OCR FAIL] {f.name}: {r['status']}")

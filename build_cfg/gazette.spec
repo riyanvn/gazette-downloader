@@ -18,6 +18,8 @@ datas += [(ROOT + "/indian_state_gazette_platform.py", ".")]
 import os as _os
 if _os.path.exists(ROOT + "/build_cfg/tesseract_bundle.zip"):
     datas += [(ROOT + "/build_cfg/tesseract_bundle.zip", ".")]
+if _os.path.exists(ROOT + "/build_cfg/eng.traineddata"):
+    datas += [(ROOT + "/build_cfg/eng.traineddata", ".")]
 
 a = Analysis([ROOT + "/gazette_app.py"], datas=datas, binaries=binaries, hiddenimports=hidden,
              excludes=["tkinter", "matplotlib", "numpy", "pkg_resources", "setuptools"], noarchive=False)

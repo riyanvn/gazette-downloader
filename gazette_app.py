@@ -91,7 +91,8 @@ class Job:
         self.ocr = ocr
         self.stop_event = threading.Event()
         self.claimed: set = set()  # files already handed to a state's text-recognition step
-        self.states = [{"key": s["key"], "name": s["name"], "status": "waiting", "files": 0, "failed": 0, "check": "", "activity": "", "ocr_pages": 0, "ocr_files": 0} for s in states]
+        self.states = [{"key": s["key"], "name": s["name"], "status": "waiting", "files": 0, "failed": 0, "check": "", "activity": "", "ocr_pages": 0, "ocr_files": 0,
+                        "ocr_failed": 0, "ocr_skipped": 0} for s in states]
         self.log: collections.deque = collections.deque(maxlen=4000)
         self.log_start = 0  # line number of log[0]
         self.status = "running"
@@ -180,11 +181,15 @@ class Job:
             return
         st["status"] = "ocr"
         st["activity"] = "Checking which files need text recognition"
-        langs = gazette_ocr.STATE_LANGS.get(str(st["key"]), "eng")
+        langs = "eng"  # English only: other scripts are left as published (see gazette_ocr.looks_english)
 
         def log(line: str) -> None:
             self.add_log("    " + line)
-            if line.startswith("[OCR OK]"):
+            if line.startswith("[OCR FAIL]"):
+                st["ocr_failed"] = int(st["ocr_failed"]) + 1
+            elif line.startswith("[OCR SKIP]"):
+                st["ocr_skipped"] = int(st["ocr_skipped"]) + 1
+            elif line.startswith("[OCR OK]"):
                 m = re.search(r"\] (.+?): (\d+) page", line)
                 if m:
                     st["ocr_files"] = int(st["ocr_files"]) + 1
@@ -199,7 +204,7 @@ class Job:
 
         try:
             gazette_ocr.ocr_files(sorted(files), langs, log=log, index_csv=self.out_dir / "ocr_index.csv",
-                                  stop=self.stop_event, progress=progress)
+                                  stop=self.stop_event, progress=progress, english_only=True)
         except Exception as e:
             self.add_log(f"    [OCR FAIL] Text recognition stopped: {e}")
 
@@ -256,6 +261,51 @@ def run_scraper(args: List[str]) -> None:
 
 JOB: Optional[Job] = None
 STATES: List[Dict[str, str]] = []
+
+
+def clean_path(raw: object) -> Path:
+    """Accept what people paste: surrounding quotes or spaces, ~, or a relative name (put under home)."""
+    text = str(raw or "").strip().strip("\"'\u2018\u2019\u201c\u201d").strip()
+    out = Path(text).expanduser() if text else DEFAULT_OUT
+    return out if out.is_absolute() else Path.home() / out
+
+
+def google_drive_folder() -> Optional[str]:
+    """The 'My Drive' folder of Google Drive for desktop, if it is installed."""
+    cands: List[Path] = []
+    if sys.platform == "darwin":
+        cands = sorted((Path.home() / "Library" / "CloudStorage").glob("GoogleDrive-*/My Drive"))
+    elif os.name == "nt":
+        for letter in "GHIJKLMNOPQRSTUVWXYZDEF":
+            cands.append(Path(f"{letter}:/My Drive"))
+    for c in cands:
+        try:
+            if c.is_dir():
+                return str(c / "Gazettes")
+        except OSError:
+            continue
+    return None
+
+
+def choose_folder() -> Optional[str]:
+    """Show the system's own folder picker. Returns None if the person cancels."""
+    try:
+        if sys.platform == "darwin":
+            r = subprocess.run(["osascript", "-e", 'POSIX path of (choose folder with prompt "Save gazettes in:")'],
+                               capture_output=True, text=True, timeout=600)
+            return r.stdout.strip() or None
+        if os.name == "nt":
+            ps = ("Add-Type -AssemblyName System.Windows.Forms;"
+                  "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};"
+                  "$f=New-Object System.Windows.Forms.FolderBrowserDialog;$f.Description='Save gazettes in:';"
+                  "if($f.ShowDialog($o) -eq 'OK'){[Console]::Out.Write($f.SelectedPath)}")
+            r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True,
+                               timeout=600, creationflags=NO_WINDOW)
+            return r.stdout.strip() or None
+        r = subprocess.run(["zenity", "--file-selection", "--directory"], capture_output=True, text=True, timeout=600)
+        return r.stdout.strip() or None
+    except Exception:
+        return None
 
 
 def open_folder(path: Path) -> None:
@@ -315,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._api_ok():
             return self._json(403, {"error": "forbidden"})
         if url.path == "/api/states":
-            return self._json(200, {"states": STATES})
+            return self._json(200, {"states": STATES, "drive": google_drive_folder()})
         if url.path == "/api/ping":
             global LAST_PING
             LAST_PING = time.time()
@@ -349,7 +399,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "The end date is before the start date."})
             if d_to > dt.date.today() + dt.timedelta(days=1):
                 return self._json(400, {"error": "The end date is in the future."})
-            out = Path(str(body.get("out") or DEFAULT_OUT)).expanduser()
+            out = clean_path(body.get("out"))
             if not out.is_absolute():
                 out = Path.home() / out
             try:
@@ -365,12 +415,14 @@ class Handler(BaseHTTPRequestHandler):
                 JOB.stop()
             return self._json(200, {"ok": True})
         if url.path == "/api/open":
-            target = JOB.out_dir if JOB is not None else Path(str(body.get("out") or DEFAULT_OUT)).expanduser()
+            target = JOB.out_dir if JOB is not None else clean_path(body.get("out"))
             try:
                 open_folder(target)
             except Exception as e:
                 return self._json(500, {"error": str(e)})
             return self._json(200, {"ok": True})
+        if url.path == "/api/choose":
+            return self._json(200, {"path": choose_folder()})
         if url.path == "/api/quit":
             if JOB is not None:
                 JOB.stop()
@@ -423,6 +475,7 @@ PAGE = r"""<!DOCTYPE html>
   td.num { text-align:right; font-variant-numeric:tabular-nums; }
   .chip { font-size:12px; padding:2px 8px; border-radius:20px; background:#eef0f4; color:var(--muted); }
   .chip.running, .chip.ocr { background:#e6efff; color:var(--accent); }
+  b.bad { color:var(--bad); font-weight:600; }
   .chip.done { background:#e4f4ea; color:var(--ok); }
   .chip.error, .chip.stopped { background:#fbe9e7; color:var(--bad); }
   .bar { height:6px; background:#eef0f4; border-radius:6px; overflow:hidden; margin:10px 0 14px; }
@@ -471,16 +524,18 @@ PAGE = r"""<!DOCTYPE html>
       <label class="choice"><input type="radio" name="scope" value="all">
         <div><b>Everything</b><span>Every gazette the site lists, private notices included. Some states publish thousands of these a month.</span></div></label>
       <label class="choice tick"><input type="checkbox" id="ocr" checked>
-        <div><b>Make scanned gazettes searchable</b><span>Some states publish scans, or Hindi in old fonts that cannot be searched (Madhya Pradesh, Uttarakhand, Odisha, Jharkhand, Chhattisgarh, HP, UP, Bihar and parts of others). This reads those pages and adds hidden, searchable text. The pages look the same and files grow only slightly. It adds time: roughly 5 to 15 seconds per scanned page.</span></div></label>
+        <div><b>Make scanned English gazettes searchable</b><span>Some states publish scanned pages with no text (Odisha, Sikkim, Telangana and others). This reads the English ones and adds hidden, searchable text. The pages look the same and files grow only slightly. Scans in Hindi and other languages are left as they are. Adds roughly 1 to 2 seconds per scanned page.</span></div></label>
     </section>
 
     <section>
       <h2><span class="n">4</span>Where to save?</h2>
       <div class="row">
         <input type="text" id="out" aria-label="Save folder">
+        <button type="button" id="choose">Choose folder…</button>
+        <button type="button" id="drive" style="display:none">Google Drive</button>
         <button type="button" id="openFolder">Open folder</button>
       </div>
-      <p class="hint">Files are sorted into a folder per state and year, with a spreadsheet index (gazette_master_index.csv).</p>
+      <p class="hint">Files are sorted into a folder per state and year, with a spreadsheet index (gazette_master_index.csv). To save straight to Google Drive, install Google Drive for desktop and use the Google Drive button.</p>
     </section>
 
     <div class="actions">
@@ -544,7 +599,8 @@ function poll(){
     const rows = j.states.map(s => {
       const label = {waiting:"Waiting", running:"Downloading", ocr:"Making searchable", done:"Done", error:"Problem", stopped:"Stopped", skipped:"Skipped"}[s.status] || s.status;
       const check = s.check === "incomplete" ? " · some files missing, see details" : (s.check === "complete" ? " · checked against the official list" : "");
-      const ocrNote = s.ocr_pages ? ` · ${s.ocr_pages} scanned page${s.ocr_pages===1?"":"s"} made searchable` : "";
+      let ocrNote = s.ocr_pages ? ` · ${s.ocr_pages} scanned page${s.ocr_pages===1?"":"s"} made searchable` : "";
+      if (s.ocr_failed) ocrNote += ` · <b class="bad">${s.ocr_failed} file${s.ocr_failed===1?"":"s"} could not be read, see details</b>`;
       const act = (s.status === "running" || s.status === "ocr") && s.activity ? `<div class="hint act">${esc(s.activity)}</div>` : "";
       return `<tr><td>${s.name}</td><td><span class="chip ${s.status}">${label}</span><span class="hint">${check}${ocrNote}</span>${act}</td><td class="num">${s.files} file${s.files===1?"":"s"}</td></tr>`;
     }).join("");
@@ -566,7 +622,9 @@ function poll(){
   }).catch(() => { $("#ptitle").textContent = "Lost contact with the downloader. Is its window still open?"; });
 }
 
-api("/api/states").then(j => { STATES = j.states || []; renderStates(); });
+api("/api/states").then(j => { STATES = j.states || []; renderStates();
+  if (j.drive){ const b = $("#drive"); b.style.display = ""; b.title = j.drive; b.onclick = () => { $("#out").value = j.drive; }; } });
+$("#choose").onclick = () => { $("#choose").disabled = true; api("/api/choose", {method:"POST", body:"{}"}).then(j => { $("#choose").disabled = false; if (j.path) $("#out").value = j.path; }); };
 $("#out").value = DEFAULT_OUT;
 setRange(30);
 $("#filter").addEventListener("input", renderStates);
