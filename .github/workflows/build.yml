@@ -24,6 +24,7 @@ jobs:
           - os: macos-15-intel
             asset: Gazette-Downloader-Mac-Intel.zip
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -74,6 +75,11 @@ jobs:
           ls -la assets
           [ -n "$(ls assets)" ] || { echo "Nothing was built"; exit 1; }
           TAG="v1.${{ github.run_number }}"
-          gh release create "$TAG" assets/* --repo "${{ github.repository }}" --target "${{ github.sha }}" \
-            --title "Gazette Downloader $TAG" --latest \
-            --notes "Download the file for your computer from the list below. Step-by-step help: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            # A re-run of a job that failed earlier: add its file to the release already made.
+            gh release upload "$TAG" assets/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" assets/* --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+              --title "Gazette Downloader $TAG" --latest \
+              --notes "Download the file for your computer from the list below. Step-by-step help: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+          fi
