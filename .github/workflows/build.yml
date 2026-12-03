@@ -19,10 +19,9 @@ jobs:
         include:
           - os: windows-latest
             asset: Gazette-Downloader-Windows.exe
-          - os: macos-latest
-            asset: Gazette-Downloader-Mac-Apple-Silicon.zip
+          # One Mac build for every Mac: Apple-chip Macs run it through Rosetta (macOS offers to install it once).
           - os: macos-15-intel
-            asset: Gazette-Downloader-Mac-Intel.zip
+            asset: Gazette-Downloader-Mac.zip
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:

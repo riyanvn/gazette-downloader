@@ -45,10 +45,8 @@
     <h2>1. Download the app</h2>
     <div class="btns" id="btns">
       <a class="dl" id="win" href="https://github.com/riyanvn/gazette-downloader/releases/latest/download/Gazette-Downloader-Windows.exe">Windows<small>Windows 10 or 11</small></a>
-      <a class="dl" id="macarm" href="https://github.com/riyanvn/gazette-downloader/releases/latest/download/Gazette-Downloader-Mac-Apple-Silicon.zip">Mac with Apple chip<small>M1, M2, M3, M4 and later</small></a>
-      <a class="dl" id="macintel" href="https://github.com/riyanvn/gazette-downloader/releases/latest/download/Gazette-Downloader-Mac-Intel.zip">Mac with Intel chip<small>older Macs</small></a>
+      <a class="dl" id="mac" href="https://github.com/riyanvn/gazette-downloader/releases/latest/download/Gazette-Downloader-Mac.zip">Mac<small>macOS 13 or later, any Mac</small></a>
     </div>
-    <p class="note" id="macwhich" style="display:none">Not sure which Mac you have? Click the Apple menu in the top-left corner and choose <b class="ui">About This Mac</b>. If it says <b class="ui">Chip: Apple M…</b>, pick "Apple chip". If it says <b class="ui">Processor: Intel</b>, pick "Intel chip".</p>
   </section>
 
   <section class="card">
@@ -70,6 +68,7 @@
         <li>Drag <b class="ui">Gazette Downloader</b> into your <b class="ui">Applications</b> folder.</li>
         <li>Double-click it. A message says Apple could not check it. Click <b class="ui">Done</b> (or <b class="ui">OK</b>).</li>
         <li>Open <b class="ui">System Settings</b>, click <b class="ui">Privacy &amp; Security</b> and scroll down. Next to "Gazette Downloader was blocked", click <b class="ui">Open Anyway</b>, type your Mac password, and click <b class="ui">Open Anyway</b> again.</li>
+        <li>On newer Macs a box may ask to install <b class="ui">Rosetta</b>. Click <b class="ui">Install</b> and wait a minute. This happens only once.</li>
         <li>Your web browser opens with the Gazette Downloader page. From now on a normal double-click works.</li>
       </ol>
       <p class="note">On older Macs (macOS 14 or earlier) you can instead right-click the app, choose <b class="ui">Open</b>, then click <b class="ui">Open</b>.</p>
@@ -105,9 +104,7 @@
     document.getElementById("tWin").className = win ? "on" : ""; document.getElementById("tMac").className = win ? "" : "on"; }
   document.getElementById("tWin").onclick = () => tab(true);
   document.getElementById("tMac").onclick = () => tab(false);
-  if (isMac){ tab(false); document.getElementById("macwhich").style.display = "";
-    const b = document.getElementById("btns"); b.prepend(document.getElementById("macintel")); b.prepend(document.getElementById("macarm"));
-    document.getElementById("macarm").classList.add("main"); }
+  if (isMac){ tab(false); const m = document.getElementById("mac"); document.getElementById("btns").prepend(m); m.classList.add("main"); }
   else { document.getElementById("win").classList.add("main"); }
 </script>
 </body>
