@@ -178,10 +178,17 @@ def _urlopen(req: urllib.request.Request):
 # ---------------------------------------------------------------------------
 # Which pages need OCR
 # ---------------------------------------------------------------------------
-def page_problem(text: str, langs: str, scanned_only: bool = False) -> str:
+SCAN_COVER = 0.4       # an image covering this share of the page ...
+SCAN_MAX_CHARS = 1000  # ... with less typed text than this is treated as a scan (typed pages hold several thousand)
+
+
+def page_problem(text: str, langs: str, scanned_only: bool = False, image_cover: float = 0.0) -> str:
     """'' if the page's existing text is usable, otherwise a short reason."""
-    if len(re.sub(r"\s", "", text)) < 25:
+    chars = len(re.sub(r"\s", "", text))
+    if chars < 25:
         return "no text"
+    if image_cover >= SCAN_COVER and chars < SCAN_MAX_CHARS:
+        return "scan with a typed header"   # e.g. a typed masthead above a scanned notification
     if scanned_only:
         return ""
     main = langs.split("+")[0]
@@ -209,7 +216,7 @@ def _pages_needing_ocr(path: Path, langs: str, scanned_only: bool = False) -> Tu
         for i in range(len(pdf)):
             page = pdf[i]
             tp = page.get_textpage()
-            reason = page_problem(tp.get_text_range(), langs, scanned_only)
+            reason = page_problem(tp.get_text_range(), langs, scanned_only, _image_cover(page))
             tp.close()
             page.close()
             if reason:
@@ -217,6 +224,22 @@ def _pages_needing_ocr(path: Path, langs: str, scanned_only: bool = False) -> Tu
         return out, len(pdf)
     finally:
         pdf.close()
+
+
+def _image_cover(page: "pdfium.PdfPage") -> float:
+    """Share of the page covered by its largest image (scanned pages are one big image)."""
+    try:
+        w, h = page.get_size()
+        area = max(w * h, 1.0)
+        best = 0.0
+        for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE], max_depth=3):
+            box = obj.get_bounds() if hasattr(obj, "get_bounds") else obj.get_pos()
+            left, bottom, right, top = box[:4]
+            cover = max(0.0, min(right, w) - max(left, 0.0)) * max(0.0, min(top, h) - max(bottom, 0.0)) / area
+            best = max(best, cover)
+        return best
+    except Exception:
+        return 0.0
 
 
 def already_done(path: Path) -> bool:
