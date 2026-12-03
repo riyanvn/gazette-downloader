@@ -5,4 +5,6 @@ truststore
 pdfminer.six
 selenium
 pypdfium2
-pikepdf
+# Intel Mac: newer pikepdf releases ship no build that runs on macOS 13-14
+pikepdf==9.11.0; sys_platform == "darwin" and platform_machine == "x86_64"
+pikepdf; sys_platform != "darwin" or platform_machine != "x86_64"
