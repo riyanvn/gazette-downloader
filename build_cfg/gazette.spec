@@ -20,7 +20,7 @@ if _os.path.exists(ROOT + "/build_cfg/tesseract_bundle.zip"):
     datas += [(ROOT + "/build_cfg/tesseract_bundle.zip", ".")]
 
 a = Analysis([ROOT + "/gazette_app.py"], datas=datas, binaries=binaries, hiddenimports=hidden,
-             excludes=["tkinter", "matplotlib", "numpy", "PIL", "pkg_resources", "setuptools"], noarchive=False)
+             excludes=["tkinter", "matplotlib", "numpy", "pkg_resources", "setuptools"], noarchive=False)
 pyz = PYZ(a.pure)
 icon = ROOT + "/build_cfg/icon.ico" if sys.platform == "win32" else ROOT + "/build_cfg/icon.icns"
 
