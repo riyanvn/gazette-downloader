@@ -89,7 +89,7 @@ def find_tesseract(log: Log = print) -> Optional[str]:
     if bundle.exists():
         stamp = str(int(bundle.stat().st_size))
         target = CACHE / f"tesseract-{stamp}"
-        found = list(target.rglob(exe)) if target.exists() else []
+        found = _programs(target, exe)
         if not found:
             log("[OCR] Setting up the text-recognition program (one time only) ...")
             tmp = CACHE / f"tesseract-unpack-{os.getpid()}"
@@ -102,7 +102,7 @@ def find_tesseract(log: Log = print) -> Optional[str]:
                     f.chmod(0o755)
             shutil.rmtree(target, ignore_errors=True)
             tmp.rename(target)
-            found = list(target.rglob(exe))
+            found = _programs(target, exe)
         if found:
             return str(found[0])
     return shutil.which("tesseract")
@@ -130,6 +130,12 @@ def _ensure_font(tess: Optional[str], log: Log) -> bool:
     except Exception as e:
         log(f"[OCR] Could not get Tesseract's PDF font: {e}")
         return False
+
+
+def _programs(root: Path, exe: str) -> List[Path]:
+    if not root.exists():
+        return []
+    return sorted((p for p in root.rglob(exe) if p.is_file()), key=lambda p: len(p.parts))
 
 
 def ensure_langs(langs: str, log: Log = print, tess: Optional[str] = None) -> bool:

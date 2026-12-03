@@ -5,7 +5,7 @@ name: Build apps
 on:
   push:
     branches: [main]
-    paths: ["gazette_app.py", "indian_state_gazette_platform.py", "requirements.txt", "build_cfg/**", ".github/workflows/build.yml"]
+    paths: ["gazette_app.py", "gazette_ocr.py", "indian_state_gazette_platform.py", "requirements.txt", "build_cfg/**", ".github/workflows/build.yml"]
   workflow_dispatch:
 
 permissions:
@@ -32,7 +32,46 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements.txt pyinstaller pillow
+
+      # Tesseract (text recognition for scanned gazettes) is zipped into the app; language models
+      # are not included and download on first use.
+      - name: Bundle Tesseract (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install tesseract -y --no-progress
+          $src = "C:\Program Files\Tesseract-OCR"
+          New-Item -ItemType Directory -Force tess_stage\tesseract | Out-Null
+          Copy-Item "$src\*" tess_stage\tesseract -Recurse
+          Get-ChildItem tess_stage\tesseract\tessdata -Filter *.traineddata | Remove-Item
+          Remove-Item tess_stage\tesseract\doc, tess_stage\tesseract\*.html -Recurse -ErrorAction SilentlyContinue
+          & tess_stage\tesseract\tesseract.exe --version
+          Compress-Archive tess_stage\tesseract build_cfg\tesseract_bundle.zip
+
+      - name: Bundle Tesseract (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          # conda-forge builds run on older macOS versions than Homebrew's, so the app keeps working on macOS 13+.
+          curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj bin/micromamba
+          ./bin/micromamba create -y -q -p "$PWD/tessenv" -c conda-forge tesseract
+          brew install dylibbundler
+          mkdir -p tess_stage/tesseract/bin tess_stage/tesseract/share/tessdata
+          cp tessenv/bin/tesseract tess_stage/tesseract/bin/
+          cp tessenv/share/tessdata/pdf.ttf tess_stage/tesseract/share/tessdata/ || true
+          dylibbundler -of -cd -b -x tess_stage/tesseract/bin/tesseract -d tess_stage/tesseract/lib \
+            -p @executable_path/../lib/ -s "$PWD/tessenv/lib"
+          for f in tess_stage/tesseract/lib/*.dylib tess_stage/tesseract/bin/tesseract; do codesign --force --sign - "$f"; done
+          if otool -L tess_stage/tesseract/bin/tesseract tess_stage/tesseract/lib/*.dylib | grep -q tessenv; then
+            echo "A library still points at the build folder"; exit 1; fi
+          mv tessenv tessenv_moved   # prove the bundle runs without the build environment
+          tess_stage/tesseract/bin/tesseract --version
+          (cd tess_stage && zip -qr ../build_cfg/tesseract_bundle.zip tesseract)
+          ls -la build_cfg/tesseract_bundle.zip
+
+      - name: Make a scanned test page
+        run: |
+          python -c "from PIL import Image, ImageDraw, ImageFont; im=Image.new('L',(2480,3508),255); d=ImageDraw.Draw(im); f=ImageFont.load_default(size=90); [d.text((200,300+i*200),t,fill=0,font=f) for i,t in enumerate(['THE TEST GAZETTE','NOTIFICATION','No. 42 of 2025'])]; im.save('scan_test.pdf',resolution=300)"
       - name: Build
         run: pyinstaller --noconfirm build_cfg/gazette.spec
 
@@ -43,12 +82,16 @@ jobs:
           $p = Start-Process -FilePath "dist\Gazette Downloader.exe" -ArgumentList "--self-test" -Wait -PassThru
           Get-Content "$env:TEMP\gazette_downloader_log.txt" -ErrorAction SilentlyContinue | Select-Object -Last 15
           if ($p.ExitCode -ne 0) { throw "Self-test failed" }
+          $q = Start-Process -FilePath "dist\Gazette Downloader.exe" -ArgumentList "--ocr-test", "scan_test.pdf", "NOTIFICATION" -Wait -PassThru
+          Get-Content "$env:TEMP\gazette_downloader_log.txt" -ErrorAction SilentlyContinue | Select-Object -Last 8
+          if ($q.ExitCode -ne 0) { throw "OCR test failed" }
           Copy-Item "dist\Gazette Downloader.exe" "${{ matrix.asset }}"
 
       - name: Check and package (Mac)
         if: runner.os == 'macOS'
         run: |
           "dist/Gazette Downloader.app/Contents/MacOS/Gazette Downloader" --self-test
+          "dist/Gazette Downloader.app/Contents/MacOS/Gazette Downloader" --ocr-test scan_test.pdf NOTIFICATION
           # Ad-hoc signature so Apple Silicon Macs will run it; it is still "unidentified developer".
           codesign --force --deep --sign - "dist/Gazette Downloader.app"
           ditto -c -k --keepParent "dist/Gazette Downloader.app" "${{ matrix.asset }}"
@@ -59,8 +102,7 @@ jobs:
           path: ${{ matrix.asset }}
 
   release:
-    needs: build
-    if: always() && needs.build.result != 'cancelled'
+    needs: build   # publishes only when every build and its checks passed
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

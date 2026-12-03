@@ -9,6 +9,7 @@ Downloads official State and Union Territory e-Gazette PDFs to your own computer
 | File | What it is |
 |---|---|
 | `indian_state_gazette_platform.py` | The scraper. It can be run on its own from a terminal (`python indian_state_gazette_platform.py --help`). |
+| `gazette_ocr.py` | Adds a searchable text layer to scanned pages, and to Hindi pages set in old non-Unicode fonts. Runs inside the app after each state, or on its own (`python gazette_ocr.py --state hp FOLDER`). Needs Tesseract when run from source. |
 | `gazette_app.py` | The app: a page that opens in the browser and runs the scraper on the same computer. |
 | `build_cfg/` | The recipe and icon used to package the app for Windows and Mac. |
 | `.github/workflows/build.yml` | Builds the Windows and Mac apps on GitHub and publishes them as a release. |

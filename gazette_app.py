@@ -28,6 +28,8 @@ import sys
 import threading
 import time
 import webbrowser
+
+import gazette_ocr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -82,10 +84,14 @@ def load_states() -> List[Dict[str, str]]:
 # Download job: one scraper process per state, one after another
 # ---------------------------------------------------------------------------
 class Job:
-    def __init__(self, states: List[Dict[str, str]], date_from: str, date_to: str, include_all: bool, out_dir: Path):
+    def __init__(self, states: List[Dict[str, str]], date_from: str, date_to: str, include_all: bool, out_dir: Path,
+                 ocr: bool = True):
         self.id = secrets.token_hex(6)
         self.date_from, self.date_to, self.include_all, self.out_dir = date_from, date_to, include_all, out_dir
-        self.states = [{"key": s["key"], "name": s["name"], "status": "waiting", "files": 0, "failed": 0, "check": "", "activity": ""} for s in states]
+        self.ocr = ocr
+        self.stop_event = threading.Event()
+        self.claimed: set = set()  # files already handed to a state's text-recognition step
+        self.states = [{"key": s["key"], "name": s["name"], "status": "waiting", "files": 0, "failed": 0, "check": "", "activity": "", "ocr_pages": 0, "ocr_files": 0} for s in states]
         self.log: collections.deque = collections.deque(maxlen=4000)
         self.log_start = 0  # line number of log[0]
         self.status = "running"
@@ -107,7 +113,7 @@ class Job:
             return {
                 "id": self.id, "status": self.status, "states": [dict(s) for s in self.states],
                 "out_dir": str(self.out_dir), "from": self.date_from, "to": self.date_to,
-                "include_all": self.include_all, "log": lines, "next": first + len(lines),
+                "include_all": self.include_all, "ocr": self.ocr, "log": lines, "next": first + len(lines),
                 "elapsed": int(time.time() - self.started),
             }
 
@@ -118,6 +124,7 @@ class Job:
                 st["status"] = "skipped"
                 continue
             st["status"] = "running"
+            started = time.time()
             cmd = scraper_command() + ["--state", st["key"], "--from-date", self.date_from,
                    "--to-date", self.date_to, "--output-dir", str(self.out_dir)]
             if self.include_all:
@@ -149,13 +156,56 @@ class Job:
                 code = -1
             if self.stop_requested:
                 st["status"] = "stopped"
-            else:
-                st["status"] = "done" if code == 0 else "error"
+                continue
+            if self.ocr:
+                self.make_searchable(st, started)
+            st["status"] = "done" if code == 0 else "error"
         self.proc = None
         self.status = "stopped" if self.stop_requested else "finished"
 
+    def make_searchable(self, st: Dict[str, object], started: float) -> None:
+        """Add a text layer to the files this state just downloaded, where they lack usable text."""
+        files = []
+        for d, _, names in os.walk(self.out_dir):
+            for n in names:
+                if n.lower().endswith(".pdf"):
+                    p = Path(d) / n
+                    try:
+                        if p not in self.claimed and p.stat().st_mtime >= started - 1:
+                            files.append(p)
+                    except OSError:
+                        pass
+        self.claimed.update(files)
+        if not files:
+            return
+        st["status"] = "ocr"
+        st["activity"] = "Checking which files need text recognition"
+        langs = gazette_ocr.STATE_LANGS.get(str(st["key"]), "eng")
+
+        def log(line: str) -> None:
+            self.add_log("    " + line)
+            if line.startswith("[OCR OK]"):
+                m = re.search(r"\] (.+?): (\d+) page", line)
+                if m:
+                    st["ocr_files"] = int(st["ocr_files"]) + 1
+                    st["ocr_pages"] = int(st["ocr_pages"]) + int(m.group(2))
+            elif line.startswith("[OCR] ") and ": " in line and " of " in line:
+                st["activity"] = "Reading scanned pages: " + line[6:].split(":")[0]
+            elif line.startswith("[OCR] "):
+                st["activity"] = line[6:]
+
+        def progress(k: int, n: int, done: int) -> None:
+            st["activity"] = f"Checked {k} of {n} files"
+
+        try:
+            gazette_ocr.ocr_files(sorted(files), langs, log=log, index_csv=self.out_dir / "ocr_index.csv",
+                                  stop=self.stop_event, progress=progress)
+        except Exception as e:
+            self.add_log(f"    [OCR FAIL] Text recognition stopped: {e}")
+
     def stop(self) -> None:
         self.stop_requested = True
+        self.stop_event.set()
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
 
@@ -306,7 +356,8 @@ class Handler(BaseHTTPRequestHandler):
                 out.mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 return self._json(400, {"error": f"Cannot use that folder: {e}"})
-            JOB = Job(chosen, d_from.isoformat(), d_to.isoformat(), bool(body.get("include_all")), out)
+            JOB = Job(chosen, d_from.isoformat(), d_to.isoformat(), bool(body.get("include_all")), out,
+                      ocr=bool(body.get("ocr", True)))
             threading.Thread(target=JOB.run, daemon=True).start()
             return self._json(200, {"id": JOB.id})
         if url.path == "/api/stop":
@@ -371,7 +422,7 @@ PAGE = r"""<!DOCTYPE html>
   td { padding:7px 6px; border-bottom:1px solid var(--line); }
   td.num { text-align:right; font-variant-numeric:tabular-nums; }
   .chip { font-size:12px; padding:2px 8px; border-radius:20px; background:#eef0f4; color:var(--muted); }
-  .chip.running { background:#e6efff; color:var(--accent); }
+  .chip.running, .chip.ocr { background:#e6efff; color:var(--accent); }
   .chip.done { background:#e4f4ea; color:var(--ok); }
   .chip.error, .chip.stopped { background:#fbe9e7; color:var(--bad); }
   .bar { height:6px; background:#eef0f4; border-radius:6px; overflow:hidden; margin:10px 0 14px; }
@@ -419,6 +470,8 @@ PAGE = r"""<!DOCTYPE html>
         <div><b>Government notifications only (recommended)</b><span>Acts, bills, rules, regulations, commencement notifications and other notices issued by the state. Leaves out name, surname, religion and gender changes, affidavits and private advertisements.</span></div></label>
       <label class="choice"><input type="radio" name="scope" value="all">
         <div><b>Everything</b><span>Every gazette the site lists, private notices included. Some states publish thousands of these a month.</span></div></label>
+      <label class="choice tick"><input type="checkbox" id="ocr" checked>
+        <div><b>Make scanned gazettes searchable</b><span>Some states publish scans, or Hindi in old fonts that cannot be searched (Madhya Pradesh, Uttarakhand, Odisha, Jharkhand, Chhattisgarh, HP, UP, Bihar and parts of others). This reads those pages and adds hidden, searchable text. The pages look the same and files grow only slightly. It adds time: roughly 5 to 15 seconds per scanned page.</span></div></label>
     </section>
 
     <section>
@@ -489,14 +542,15 @@ function poll(){
     if (j.status === "idle") return;
     showProgress(true);
     const rows = j.states.map(s => {
-      const label = {waiting:"Waiting", running:"Downloading", done:"Done", error:"Problem", stopped:"Stopped", skipped:"Skipped"}[s.status] || s.status;
+      const label = {waiting:"Waiting", running:"Downloading", ocr:"Making searchable", done:"Done", error:"Problem", stopped:"Stopped", skipped:"Skipped"}[s.status] || s.status;
       const check = s.check === "incomplete" ? " · some files missing, see details" : (s.check === "complete" ? " · checked against the official list" : "");
-      const act = s.status === "running" && s.activity ? `<div class="hint act">${esc(s.activity)}</div>` : "";
-      return `<tr><td>${s.name}</td><td><span class="chip ${s.status}">${label}</span><span class="hint">${check}</span>${act}</td><td class="num">${s.files} file${s.files===1?"":"s"}</td></tr>`;
+      const ocrNote = s.ocr_pages ? ` · ${s.ocr_pages} scanned page${s.ocr_pages===1?"":"s"} made searchable` : "";
+      const act = (s.status === "running" || s.status === "ocr") && s.activity ? `<div class="hint act">${esc(s.activity)}</div>` : "";
+      return `<tr><td>${s.name}</td><td><span class="chip ${s.status}">${label}</span><span class="hint">${check}${ocrNote}</span>${act}</td><td class="num">${s.files} file${s.files===1?"":"s"}</td></tr>`;
     }).join("");
     $("#ptable").innerHTML = rows;
     const finished = j.states.filter(s => ["done","error","stopped","skipped"].includes(s.status)).length;
-    const running = j.states.some(s => s.status === "running");
+    const running = j.states.some(s => s.status === "running" || s.status === "ocr");
     $("#barfill").style.width = Math.max(100 * finished / j.states.length, running ? 4 : 0) + "%";
     $("#barfill").parentNode.classList.toggle("busy", j.status === "running");
     const total = j.states.reduce((a, s) => a + s.files, 0);
@@ -529,7 +583,7 @@ $("#form").addEventListener("submit", e => {
   e.preventDefault(); $("#err").textContent = "";
   const states = STATES.filter(s => s.checked).map(s => s.key);
   if (!states.length){ $("#err").textContent = "Pick at least one state."; return; }
-  const body = {states, from:$("#from").value, to:$("#to").value, include_all: document.querySelector("input[name=scope]:checked").value === "all", out:$("#out").value};
+  const body = {states, from:$("#from").value, to:$("#to").value, include_all: document.querySelector("input[name=scope]:checked").value === "all", ocr: $("#ocr").checked, out:$("#out").value};
   $("#start").disabled = true;
   api("/api/start", {method:"POST", body:JSON.stringify(body)}).then(j => {
     $("#start").disabled = false;
@@ -591,6 +645,18 @@ def self_test() -> int:
     return 0 if ok else 1
 
 
+def ocr_test(pdf: Path, word: str) -> int:
+    """Packaged-app check: OCR a scanned test page with the bundled Tesseract and find WORD in the result."""
+    import pypdfium2 as pdfium
+    totals = gazette_ocr.ocr_files([pdf], "eng", log=print)
+    doc = pdfium.PdfDocument(str(pdf))
+    text = " ".join(doc[i].get_textpage().get_text_range() for i in range(len(doc)))
+    ok = totals["ocr_pages"] >= 1 and word.lower() in text.lower()
+    print("OCR text:", text.strip()[:200])
+    print("OCR-TEST", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
 def main() -> None:
     global PORT, STATES
     quiet_output()
@@ -600,6 +666,8 @@ def main() -> None:
         sys.exit(f"Cannot find the downloader script next to this file: {SCRAPER}")
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         sys.exit(self_test())
+    if len(sys.argv) > 3 and sys.argv[1] == "--ocr-test":
+        sys.exit(ocr_test(Path(sys.argv[2]), sys.argv[3]))
     running = existing_instance()
     if running:
         webbrowser.open(running)

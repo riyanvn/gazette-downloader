@@ -5,7 +5,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = SPECPATH.rsplit("build_cfg", 1)[0] if "build_cfg" in SPECPATH else SPECPATH
 datas, binaries, hidden = [], [], []
-for pkg in ("selenium", "pdfminer", "truststore", "certifi"):
+for pkg in ("selenium", "pdfminer", "truststore", "certifi", "pypdfium2", "pypdfium2_raw", "pikepdf"):
     d, b, h = collect_all(pkg)
     datas += d; binaries += b; hidden += h
 hidden += collect_submodules("bs4") + collect_submodules("lxml") + [
@@ -14,6 +14,10 @@ hidden += collect_submodules("bs4") + collect_submodules("lxml") + [
 ]
 # The scraper is shipped as a file and run by the app, so its own imports are listed above.
 datas += [(ROOT + "/indian_state_gazette_platform.py", ".")]
+# Tesseract for scanned gazettes: zipped by the build workflow, unpacked by the app on first use.
+import os as _os
+if _os.path.exists(ROOT + "/build_cfg/tesseract_bundle.zip"):
+    datas += [(ROOT + "/build_cfg/tesseract_bundle.zip", ".")]
 
 a = Analysis([ROOT + "/gazette_app.py"], datas=datas, binaries=binaries, hiddenimports=hidden,
              excludes=["tkinter", "matplotlib", "numpy", "PIL", "pkg_resources", "setuptools"], noarchive=False)
