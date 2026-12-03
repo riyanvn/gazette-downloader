@@ -42,6 +42,7 @@ import pypdfium2 as pdfium
 CACHE = Path.home() / ".gazette_downloader"
 TESSDATA = Path(os.environ.get("GAZETTE_TESSDATA", CACHE / "tessdata"))
 MODEL_URL = "https://github.com/tesseract-ocr/tessdata_best/raw/main/{lang}.traineddata"
+FONT_URL = "https://github.com/tesseract-ocr/tessdata/raw/main/pdf.ttf"  # Tesseract's invisible font
 MARK = "/GazetteDownloaderOCR"   # written to the PDF's info dictionary once processed
 DPI = 300
 MAX_SIDE_PX = 5000                # cap for very large pages, keeps memory and time in check
@@ -107,9 +108,33 @@ def find_tesseract(log: Log = print) -> Optional[str]:
     return shutil.which("tesseract")
 
 
-def ensure_langs(langs: str, log: Log = print) -> bool:
+def _ensure_font(tess: Optional[str], log: Log) -> bool:
+    """Tesseract's PDF output needs pdf.ttf beside the language models: copy it from the bundle or fetch it."""
+    dest = TESSDATA / "pdf.ttf"
+    if dest.exists() and dest.stat().st_size > 100:
+        return True
+    roots = [Path(tess).resolve().parent.parent] if tess else []
+    roots += [Path("/usr/share/tesseract-ocr"), Path("/usr/local/share"), Path("/opt/homebrew/share")]
+    for root in roots:
+        try:
+            for cand in root.rglob("pdf.ttf"):
+                shutil.copyfile(cand, dest)
+                return True
+        except OSError:
+            continue
+    try:
+        req = urllib.request.Request(FONT_URL, headers={"User-Agent": "GazetteDownloader"})
+        with _urlopen(req) as r:
+            dest.write_bytes(r.read())
+        return True
+    except Exception as e:
+        log(f"[OCR] Could not get Tesseract's PDF font: {e}")
+        return False
+
+
+def ensure_langs(langs: str, log: Log = print, tess: Optional[str] = None) -> bool:
     TESSDATA.mkdir(parents=True, exist_ok=True)
-    ok = True
+    ok = _ensure_font(tess, log)
     for lang in langs.split("+"):
         dest = TESSDATA / f"{lang}.traineddata"
         if dest.exists() and dest.stat().st_size > 100_000:
@@ -207,7 +232,8 @@ def _ocr_page(tess: str, path: Path, index: int, langs: str, work: Path) -> Opti
     base = work / f"p{index}"
     _render_pgm(path, index, img)
     env = dict(os.environ, TESSDATA_PREFIX=str(TESSDATA), OMP_THREAD_LIMIT="1")
-    r = subprocess.run([tess, str(img), str(base), "-l", langs, "--dpi", str(DPI), "-c", "textonly_pdf=1", "pdf"],
+    r = subprocess.run([tess, str(img), str(base), "-l", langs, "--dpi", str(DPI), "-c", "tessedit_create_pdf=1",
+                        "-c", "tessedit_create_txt=0", "-c", "textonly_pdf=1"],
                        capture_output=True, env=env, creationflags=NO_WINDOW, timeout=900)
     img.unlink(missing_ok=True)
     pdf = base.with_suffix(".pdf")
@@ -296,7 +322,7 @@ def ocr_files(files: Iterable[Path], langs: str, log: Log = print, index_csv: Op
         log("[OCR] The text-recognition program (Tesseract) was not found, so scanned files were left as they are.")
         totals["failed"] = len(files)
         return totals
-    if not ensure_langs(langs, log):
+    if not ensure_langs(langs, log, tess):
         totals["failed"] = len(files)
         return totals
     workers = max(1, (os.cpu_count() or 2) - 1)
