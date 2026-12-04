@@ -1236,7 +1236,7 @@ def scrape_punjab(
     end_date: dt.date,
     out_root: Path,
     legislative_only: bool = True,
-    workers: int = 16,
+    workers: int = 8,
 ) -> List[Dict[str, str]]:
     filter_url = "https://dsa.punjab.gov.in/egazette/api/Final/FinalFilter"
     download_url = "https://dsa.punjab.gov.in/egazette/api/Final/Output_Copy"
@@ -1297,44 +1297,48 @@ def scrape_punjab(
         fname = safe_filename(f"{date_str}_{ntype}_{dept}_{gaz}_req{req}")
         return fname, date_str, year_str, ntype
 
-    def download_one(rec: Dict) -> None:
+    def download_one(rec: Dict, final: bool = False) -> bool:
+        """Return True when the file is on disk (new or already there)."""
         req_id = str(rec.get("Request_Id", "")).strip()
         if not req_id:
-            return
+            return True
         fname, date_str, year_str, ntype = build_punjab_filename(rec)
         out_dir = out_root / "Punjab" / year_str
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / fname
 
         if out_path.exists() and out_path.stat().st_size > 500:
-            return
+            return True
 
         s = requests.Session()
         s.headers.update(headers)
-        for attempt in range(1, 4):
+        last_err = ""
+        for attempt in range(1, 5):
             try:
                 resp = s.post(download_url, json={"Request_Id": req_id}, timeout=90)
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(2 * attempt)
-                    continue
-                if resp.status_code != 200 or not resp.content:
-                    return
-                raw = resp.content
+                raw = resp.content or b""
                 pdf_bytes: Optional[bytes] = None
-                if raw[:5] == b"%PDF-":
+                if resp.status_code == 200 and raw[:5] == b"%PDF-":
                     pdf_bytes = raw
-                else:
-                    jdata = resp.json()
+                elif resp.status_code == 200 and raw:
+                    try:
+                        jdata = resp.json()
+                    except ValueError:
+                        jdata = {}
                     inner = jdata.get("data", []) if isinstance(jdata, dict) else []
                     if inner and isinstance(inner, list) and inner[0].get("Output_File"):
                         pdf_bytes = base64.b64decode(inner[0]["Output_File"])
-                if not pdf_bytes:
-                    return
+                if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
+                    # The portal answers a busy moment with an empty body or a non-200,
+                    # so these are retried rather than dropped.
+                    last_err = f"HTTP {resp.status_code}, {len(raw)} bytes"
+                    time.sleep(2 * attempt)
+                    continue
 
                 h = sha256_bytes(pdf_bytes)
                 with hash_lock:
                     if h in seen_hashes:
-                        return
+                        return True
                     seen_hashes.add(h)
 
                 out_path.write_bytes(pdf_bytes)
@@ -1353,15 +1357,24 @@ def scrape_punjab(
                             "saved_path": str(out_path),
                         }
                     )
-                return
+                return True
             except Exception as e:
-                if attempt == 3:
-                    print(f"    [FAIL] req={req_id}: {e}")
-                    note_failure()
+                last_err = str(e)
                 time.sleep(2 * attempt)
+        if final:
+            print(f"    [FAIL] req={req_id}: {last_err}")
+            note_failure()
+        return False
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(download_one, records))
+        results = list(pool.map(download_one, records))
+    missing = [rec for rec, ok in zip(records, results) if not ok]
+    if missing:
+        print(f"  [Punjab] {len(missing)} file(s) did not come through; trying them again slowly ...")
+        time.sleep(10)
+        for rec in missing:
+            download_one(rec, final=True)
+            time.sleep(1)
 
     return metadata_rows
 
@@ -1479,6 +1492,17 @@ def scrape_hp(
 # Adapter 4: Kerala (compose.kerala.gov.in + Archive.org keralacompose API)
 # ============================================================================
 
+def kerala_category(ident: str, title: str) -> str:
+    text = f"{ident} {title}"
+    if "extraordinary" in text.lower():
+        return "Extraordinary/Statutory"
+    m = re.search(r"\bPart\s*(IV|III|II|I|4|3|2|1)\b", title, re.IGNORECASE)
+    if m:
+        roman = {"1": "I", "2": "II", "3": "III", "4": "IV"}.get(m.group(1), m.group(1).upper())
+        return f"Ordinary Part {roman}"
+    return "Ordinary"
+
+
 def scrape_kerala_via_archive_api(
     start_date: dt.date,
     end_date: dt.date,
@@ -1497,6 +1521,7 @@ def scrape_kerala_via_archive_api(
     rows_per_page = 500
 
     print(f"\n  [Kerala - Archive API] Querying digitally signed COMPOSE gazettes ({d_from} -> {d_to}) ...")
+    kerala_existing: Dict[str, Set[str]] = {}
 
     while True:
         params = {
@@ -1542,11 +1567,23 @@ def scrape_kerala_via_archive_api(
 
             out_dir = out_root / "Kerala" / yr_str
             out_dir.mkdir(parents=True, exist_ok=True)
-            fname = safe_filename(f"{raw_date}_{title}" if title else ident)
+            # Every Part III/IV notice in a week shares one title, so the
+            # Archive identifier is the only thing that tells them apart.
+            id_tail = re.sub(r"^in\.gazette\.keralacompose\.?", "", ident) or ident
+            base = f"{raw_date}_{title}" if title else ident
+            fname = safe_filename(base, max_len=140)[:-4] + "_" + safe_filename(id_tail, max_len=60)
             dest = out_dir / fname
 
             if dest.exists() and dest.stat().st_size > 500:
                 continue
+            if str(out_dir) not in kerala_existing:
+                hashes: Set[str] = set()
+                for old in out_dir.glob("*.pdf"):
+                    try:
+                        hashes.add(sha256_bytes(old.read_bytes()))
+                    except OSError:
+                        pass
+                kerala_existing[str(out_dir)] = hashes
 
             meta_url = f"https://archive.org/metadata/{ident}/files"
             pdf_url = None
@@ -1571,10 +1608,11 @@ def scrape_kerala_via_archive_api(
                     continue
                 pdf_bytes = pr.content
                 h = sha256_bytes(pdf_bytes)
-                if h in seen_hashes:
+                if h in seen_hashes or h in kerala_existing.get(str(out_dir), set()):
                     continue
                 seen_hashes.add(h)
                 dest.write_bytes(pdf_bytes)
+                kerala_existing.setdefault(str(out_dir), set()).add(h)
                 print(f"    [OK  ] {fname} ({len(pdf_bytes) // 1024} KB)")
                 metadata_rows.append(
                     {
@@ -1582,7 +1620,7 @@ def scrape_kerala_via_archive_api(
                         "state": "Kerala",
                         "notification_date": row_date.isoformat() if row_date else raw_date,
                         "year": yr_str,
-                        "category_or_part": "Extraordinary/Statutory" if "extraordinary" in ident.lower() else "Ordinary Part I/II",
+                        "category_or_part": kerala_category(ident, title),
                         "filename": fname,
                         "status": "ok",
                         "source_url": pdf_url,
@@ -2341,7 +2379,7 @@ def scrape_up(
             payload.update(base_form_values(gtype_label))
             payload["ctl00$ContentPlaceHolder_Body$txtFromDate"] = d_from_str
             payload["ctl00$ContentPlaceHolder_Body$txtToDate"] = d_to_str
-            payload["ctl00$ContentPlaceHolder_Body$ddlYear"] = year
+            payload["ctl00$ContentPlaceHolder_Body$ddlYear"] = "0"  # "0" = all upload years; the portal filters by upload year, not gazette date
             payload["__EVENTTARGET"] = ""
             payload["__EVENTARGUMENT"] = ""
 
@@ -2422,7 +2460,7 @@ def scrape_up(
                 page_payload.update(base_form_values(gtype_label))
                 page_payload["ctl00$ContentPlaceHolder_Body$txtFromDate"] = d_from_str
                 page_payload["ctl00$ContentPlaceHolder_Body$txtToDate"] = d_to_str
-                page_payload["ctl00$ContentPlaceHolder_Body$ddlYear"] = year
+                page_payload["ctl00$ContentPlaceHolder_Body$ddlYear"] = "0"  # "0" = all upload years; the portal filters by upload year, not gazette date
                 page_payload["__EVENTTARGET"] = "ctl00$ContentPlaceHolder_Body$gdvGazetteContent"
                 page_payload["__EVENTARGUMENT"] = f"Page${nxt}"
                 page_payload.pop("ctl00$ContentPlaceHolder_Body$btnSearch", None)
@@ -2760,7 +2798,7 @@ def scrape_assam(
     end_date: dt.date,
     out_root: Path,
     legislative_only: bool = True,
-    max_pages_per_series: int = 80,
+    max_pages_per_series: int = 150,
 ) -> List[Dict[str, str]]:
     """
     Assam e-Gazette Unified Scraper (Extraordinary + Weekly):
@@ -2771,11 +2809,17 @@ def scrape_assam(
         (Acts, Ordinances, Statutory Notifications) and `weekly-gazette-<YEAR>?page=<N>`.
       - Extracts issue dates from listing rows, detail pages, and PDF filenames
         (e.g. `no._663_526095-116_dated_20-09-25.pdf` -> `2025-09-20`) to filter by
-        `[start_date, end_date]`, with early stopping when a page is older than `start_date`.
+        `[start_date, end_date]`.
+      - The listings are not sorted by date and late uploads land in the next year's
+        list (Extraordinary No. 75 of 26-11-2025 sits in extraordinary-2026), so every
+        page is walked and the year after the range is scanned too.
     """
     base_domain = "https://dpns.assam.gov.in"
     session = build_http_session(referer=base_domain)
     target_years = years_in_range(start_date, end_date)
+    nxt_year = str(int(target_years[-1]) + 1) if target_years else ""
+    if nxt_year and int(nxt_year) <= dt.date.today().year:
+        target_years = list(target_years) + [nxt_year]
     seen_hashes: Set[str] = set()
     seen_pdf_urls: Set[str] = set()
     metadata_rows: List[Dict[str, str]] = []
@@ -2907,9 +2951,6 @@ def scrape_assam(
                         print(f"    [FAIL] {fname}: {e}")
                         note_failure()
 
-                if page_dates and max(page_dates) < start_date:
-                    print(f"  [STOP] All entries on Assam {series_name} page {page} (latest: {max(page_dates)}) are older than {start_date}.")
-                    break
                 time.sleep(0.5)
 
     return metadata_rows
@@ -3841,6 +3882,7 @@ def tamilnadu_listing(
         text, status = _http_text(session, f"{TN_BASE}Gazette_Publications_2008.php?id={_tn_b64(str(yr))}")
         if status == 200:
             issues: List[Tuple[dt.date, str, str]] = []
+            linked: Dict[int, dt.date] = {}
             for a in BeautifulSoup(text, "lxml").find_all("a", href=True):
                 href = a["href"].strip()
                 if not href.startswith("gazette_list_details.php"):
@@ -3849,10 +3891,50 @@ def tamilnadu_listing(
                 if not m:
                     continue
                 d = extract_date_from_text(m.group(2))
+                if d and m.group(1).isdigit():
+                    linked[int(m.group(1))] = d
                 if d and start_date <= d <= end_date:
                     issues.append((d, m.group(1), urljoin(TN_BASE, html.unescape(href))))
+            # The year page sometimes leaves an issue unlinked (No. 47 of 26-11-2025), though its
+            # detail page works. Probe each missing number once, dated a week after the issue before it.
+            pre_fetched: Dict[str, str] = {}
+            if linked:
+                last_no = max(linked)
+                horizon = min(end_date, dt.date.today())
+                expected_last = last_no + max(0, (horizon - linked[last_no]).days // 7)
+                for no in range(1, expected_last + 1):
+                    if no in linked:
+                        continue
+                    below = max((k for k in linked if k < no), default=None)
+                    above = min((k for k in linked if k > no), default=None)
+                    if below is not None:
+                        guess = linked[below] + dt.timedelta(days=7 * (no - below))
+                    elif above is not None:
+                        guess = linked[above] - dt.timedelta(days=7 * (above - no))
+                    else:
+                        continue
+                    # The detail page ignores the date value and echoes it back, so the date
+                    # comes from the weekly cadence of the neighbouring issues.
+                    for cand in (guess,):
+                        if not (start_date <= cand <= end_date):
+                            continue
+                        url = f"{TN_BASE}gazette_list_details.php?id={_tn_b64(str(no))}&date={_tn_b64(cand.isoformat())}"
+                        ptext, pstatus = _http_text(session, url)
+                        if pstatus != 200:
+                            continue
+                        pdfs = [x["href"] for x in BeautifulSoup(ptext, "lxml").select("table a[href]")
+                                if x["href"].strip().lower().endswith(".pdf")]
+                        if any(re.match(rf"0*{no}_", h.replace("\\", "/").rsplit("/", 1)[-1]) for h in pdfs):
+                            print(f"  [Tamil Nadu] Issue {no} ({cand}) is not linked on the year page; found it directly.")
+                            issues.append((cand, str(no), url))
+                            pre_fetched[url] = ptext
+                            break
+                        time.sleep(0.2)
             for d, number, detail_url in sorted(set(issues)):
-                dtext, dstatus = _http_text(session, detail_url)
+                if detail_url in pre_fetched:
+                    dtext, dstatus = pre_fetched[detail_url], 200
+                else:
+                    dtext, dstatus = _http_text(session, detail_url)
                 if dstatus != 200:
                     failures += 1
                     continue
@@ -5126,6 +5208,52 @@ def _odisha_search(
     return out, 0
 
 
+ODISHA_PRIVATE_SECTIONS: List[Tuple[str, str]] = [
+    ("Name-Surname", "change_name_surname"),
+    ("Partnership", "change_of_partnership_details"),
+    ("Gender", "change_gender"),
+]
+
+
+def _odisha_private_rows(
+    session: requests.Session, path: str, start_date: dt.date, end_date: dt.date
+) -> Tuple[List[Tuple[dt.date, str, str]], int]:
+    """(date, label, pdf url) for every row of one private section dated inside the window.
+    These sections have no date search and are not sorted by date, so every page is read
+    (10 rows a page; Name/Surname runs to 600+ pages). Page 1 is /<path>; later pages link as
+    /<path>/<n> or /website/<path>/<n>."""
+    out: List[Tuple[dt.date, str, str]] = []
+    first_url = f"{ODISHA_BASE}{path}"
+    text, status = _http_text(session, first_url)
+    if status != 200:
+        return out, 1
+    link_rx = re.compile(rf"(https?://[^\s\"']*?/{re.escape(path)}/)(\d+)")
+    found = link_rx.findall(text)
+    prefix = found[0][0] if found else f"{ODISHA_BASE}{path}/"
+    last = max([int(n) for _p, n in found] + [1])
+    page = 1
+    while True:
+        soup = BeautifulSoup(text, "lxml")
+        for tr in soup.find_all("tr"):
+            a = tr.find("a", href=lambda h: bool(h and h.strip().lower().endswith(".pdf")))
+            if a is None:
+                continue
+            tds = tr.find_all("td")
+            d = extract_date_from_text(tds[2].get_text(" ", strip=True)) if len(tds) > 2 else None
+            if d and start_date <= d <= end_date:
+                label = tds[0].get_text(" ", strip=True) if tds else ""
+                out.append((d, label, urljoin(first_url, a["href"].strip())))
+        page += 1
+        if page > last:
+            break
+        text, status = _http_text(session, f"{prefix}{page}")
+        if status != 200:
+            return out, 1
+        last = max([int(n) for _p, n in link_rx.findall(text)] + [last])
+        time.sleep(0.1)
+    return out, 0
+
+
 def odisha_listing(
     start_date: dt.date,
     end_date: dt.date,
@@ -5138,8 +5266,8 @@ def odisha_listing(
     weekly_archival_search) take f_date/t_date as dd-mm-yyyy and return 10 rows a page; they list department
     gazettes only (252 Extraordinary for 16-25 Nov 2025, none of them name changes). Files: download_gazette/<id>
     and download_gazette_weekly/<id>; the PDFs begin with blank lines before %PDF, which the downloader strips.
-    The private sections (Name/Surname, Gender, Partnership) are NOT read, in either mode: --include-all for
-    Odisha still lacks those sections.
+    The private sections (Name/Surname, Gender, Partnership) sit on separate paginated pages with no date
+    search; they are read only with --include-all (see _odisha_private_rows).
     """
     if session is None:
         session = build_http_session(referer=ODISHA_BASE)
@@ -5178,10 +5306,32 @@ def odisha_listing(
                     "match": rf"{iso}_Odisha_{series}_(?:No\d+_)?{fid}(?![0-9])",
                 }
             )
+    if not legislative_only:
+        for series, path in ODISHA_PRIVATE_SECTIONS:
+            print(f"  [Odisha] Reading the {series} section (no date search on the portal, so every page) ...")
+            prow, f = _odisha_private_rows(session, path, start_date, end_date)
+            failures += f
+            for d, label, url in prow:
+                uid = re.sub(r"\.pdf$", "", url.rsplit("/", 1)[-1], flags=re.IGNORECASE)[:12]
+                iso = d.isoformat()
+                items.append(
+                    {
+                        "series": series,
+                        "issue_date": d,
+                        "label": label[:80],
+                        "dept": "Private notice",
+                        "url": url,
+                        "fname": safe_filename(f"{iso}_Odisha_{series}_{uid}"),
+                        "key": f"{iso}-{series}-{uid}",
+                        "match": rf"{iso}_Odisha_{re.escape(series)}_{re.escape(uid)}",
+                    }
+                )
     items.sort(key=lambda it: (it["issue_date"], str(it["fname"])))  # type: ignore[arg-type,return-value]
     unique = _dedupe_fnames(items)
+    tail = ("name/gender/partnership sections not read in this mode" if legislative_only
+            else "name/gender/partnership sections included")
     print(f"\n  [Odisha] {len(unique)} file(s) listed for {start_date} -> {end_date}; {skipped_private} private item(s) skipped "
-          f"(name/gender/partnership sections are separate and not read).")
+          f"({tail}).")
     return unique, skipped_private, failures
 
 
@@ -5670,16 +5820,27 @@ def ia_fallback(
     md5_cache: Dict[Path, str] = {}
 
     def already_have(size: int, md5: str) -> bool:
-        for sz in range(size - 2, size + 3):
+        # Exact copies only. Two different gazettes can differ in size by a byte or two
+        # (Tripura 2149 vs 2093, Haryana 2739 vs 2736), so size alone proves nothing.
+        if not md5:
+            return False
+        for pth in size_index.get(size, []):
+            if pth not in md5_cache:
+                md5_cache[pth] = _md5_file(pth)
+            if md5_cache[pth] == md5:
+                return True
+        return False
+
+    def near_copy(data: bytes) -> bool:
+        # Same file with a trailing-byte difference (newline or padding after %%EOF).
+        core = data.rstrip(b"\r\n\x00 ")
+        for sz in range(len(data) - 2, len(data) + 3):
             for pth in size_index.get(sz, []):
-                if sz != size:
-                    return True  # near-identical size: same issue, trailing-byte difference
-                if not md5:
-                    return True
-                if pth not in md5_cache:
-                    md5_cache[pth] = _md5_file(pth)
-                if md5_cache[pth] == md5:
-                    return True
+                try:
+                    if pth.read_bytes().rstrip(b"\r\n\x00 ") == core:
+                        return True
+                except OSError:
+                    pass
         return False
 
     # Uttarakhand: the archive holds every notification twice (uttarakhand_new and uttarakhand_daily share
@@ -5800,6 +5961,12 @@ def ia_fallback(
                     time.sleep(3 * attempt)
             if not data.startswith(b"%PDF-") or len(data) < 1024:
                 print(f"    [IA FAIL] {ident}")
+                continue
+            with lock:
+                dup = near_copy(data)
+                if dup:
+                    counts["have"] += 1
+            if dup:
                 continue
             if needs_check and pdf_is_private_notice(data):
                 with lock:
