@@ -50,6 +50,8 @@ OK_LINE = re.compile(r"\[(?:IA |VERIFY )?OK\s*\]")
 FAIL_LINE = re.compile(r"\[(?:IA |VERIFY )?FAIL\]")
 TOTAL_LINE = re.compile(r"Total new PDFs downloaded\s*:\s*(\d+)")
 VERIFY_LINE = re.compile(r"\[VERIFY\] RESULT (\w+)")
+MISSING_LINE = re.compile(r"\[MISSING COUNT\] .*: (\d+)")
+MISSING_REPORT = "missing_report.csv"
 ARCHIVE_NOTES = {
     "andaman": "Online copies exist only for 2018 and from March 2026.",
     "arunachal": "Portal unavailable; copies come from Internet Archive, which ends in December 2025.",
@@ -92,7 +94,7 @@ class Job:
         self.stop_event = threading.Event()
         self.claimed: set = set()  # files already handed to a state's text-recognition step
         self.states = [{"key": s["key"], "name": s["name"], "status": "waiting", "files": 0, "failed": 0, "check": "", "activity": "", "ocr_pages": 0, "ocr_files": 0,
-                        "ocr_failed": 0, "ocr_skipped": 0} for s in states]
+                        "ocr_failed": 0, "ocr_skipped": 0, "missing": 0} for s in states]
         self.log: collections.deque = collections.deque(maxlen=4000)
         self.log_start = 0  # line number of log[0]
         self.status = "running"
@@ -151,6 +153,9 @@ class Job:
                     v = VERIFY_LINE.search(line)
                     if v:
                         st["check"] = v.group(1).lower()
+                    mm = MISSING_LINE.search(line)
+                    if mm:
+                        st["missing"] = int(mm.group(1))
                 code = self.proc.wait()
             except Exception as e:  # the scraper could not be started at all
                 self.add_log(f"[APP] Could not run the downloader: {e}")
@@ -309,7 +314,12 @@ def choose_folder() -> Optional[str]:
 
 
 def open_folder(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
+    """Open a folder (created if needed) or, for a .csv path, that file in the default app."""
+    if path.suffix.lower() == ".csv":
+        if not path.exists():
+            raise FileNotFoundError(f"{path.name} is not there yet")
+    else:
+        path.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
         subprocess.Popen(["open", str(path)])
     elif os.name == "nt":
@@ -416,6 +426,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True})
         if url.path == "/api/open":
             target = JOB.out_dir if JOB is not None else clean_path(body.get("out"))
+            if body.get("file") == "missing":
+                target = Path(target) / MISSING_REPORT
             try:
                 open_folder(target)
             except Exception as e:
@@ -548,9 +560,11 @@ PAGE = r"""<!DOCTYPE html>
     <h2 id="ptitle">Downloading</h2>
     <div class="bar"><div id="barfill"></div></div>
     <table><tbody id="ptable"></tbody></table>
+    <p class="hint" id="missingNote" style="display:none"></p>
     <div class="actions">
       <button type="button" class="danger" id="stop">Stop</button>
       <button type="button" id="open2">Open folder</button>
+      <button type="button" id="openMissing" style="display:none">See what's missing</button>
       <button type="button" id="again" style="display:none">New download</button>
       <button type="button" id="toggleLog">Show details</button>
     </div>
@@ -600,6 +614,7 @@ function poll(){
       const label = {waiting:"Waiting", running:"Downloading", ocr:"Making searchable", done:"Done", error:"Problem", stopped:"Stopped", skipped:"Skipped"}[s.status] || s.status;
       const check = s.check === "incomplete" ? " · some files missing, see details" : (s.check === "complete" ? " · checked against the official list" : "");
       let ocrNote = s.ocr_pages ? ` · ${s.ocr_pages} scanned page${s.ocr_pages===1?"":"s"} made searchable` : "";
+      if (s.missing) ocrNote += ` · <b class="bad">${s.missing} known gazette${s.missing===1?"":"s"} not saved, see the missing list</b>`;
       if (s.ocr_failed) ocrNote += ` · <b class="bad">${s.ocr_failed} file${s.ocr_failed===1?"":"s"} could not be read, see details</b>`;
       const act = (s.status === "running" || s.status === "ocr") && s.activity ? `<div class="hint act">${esc(s.activity)}</div>` : "";
       return `<tr><td>${s.name}</td><td><span class="chip ${s.status}">${label}</span><span class="hint">${check}${ocrNote}</span>${act}</td><td class="num">${s.files} file${s.files===1?"":"s"}</td></tr>`;
@@ -617,6 +632,10 @@ function poll(){
       timer = setTimeout(poll, 1200);
     } else {
       $("#ptitle").textContent = (j.status === "stopped" ? "Stopped. " : "Finished. ") + `${total} files saved to ${j.out_dir}`;
+      const missing = j.states.reduce((a, s) => a + (s.missing || 0), 0);
+      $("#missingNote").style.display = missing ? "" : "none";
+      $("#missingNote").textContent = `${missing} gazette${missing===1?" is":"s are"} known to exist but ${missing===1?"was":"were"} not saved: downloads that failed, and gaps in the gazette numbers. They are listed in ${"missing_report.csv"} in your folder, with links where the site gave one.`;
+      $("#openMissing").style.display = missing ? "" : "none";
       $("#stop").style.display = "none"; $("#again").style.display = "";
     }
   }).catch(() => { $("#ptitle").textContent = "Lost contact with the downloader. Is its window still open?"; });
@@ -633,9 +652,10 @@ $("#none").onclick = () => { STATES.forEach(s => s.checked = false); renderState
 document.querySelectorAll("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
 $("#openFolder").onclick = () => api("/api/open", {method:"POST", body:JSON.stringify({out:$("#out").value})});
 $("#open2").onclick = () => api("/api/open", {method:"POST", body:"{}"});
+$("#openMissing").onclick = () => api("/api/open", {method:"POST", body:JSON.stringify({file:"missing"})});
 $("#toggleLog").onclick = () => { const p = $("#log"); const on = p.style.display !== "block"; p.style.display = on ? "block" : "none"; $("#toggleLog").textContent = on ? "Hide details" : "Show details"; };
 $("#stop").onclick = () => { if (confirm("Stop the download? Files already saved are kept.")) api("/api/stop", {method:"POST", body:"{}"}); };
-$("#again").onclick = () => { showProgress(false); $("#stop").style.display = ""; $("#again").style.display = "none"; $("#log").textContent = ""; logNext = 0; };
+$("#again").onclick = () => { showProgress(false); $("#stop").style.display = ""; $("#again").style.display = "none"; $("#openMissing").style.display = "none"; $("#missingNote").style.display = "none"; $("#log").textContent = ""; logNext = 0; };
 $("#quit").onclick = e => { e.preventDefault(); if (confirm("Quit the downloader? Any download in progress stops.")) api("/api/quit", {method:"POST", body:"{}"}).then(() => { document.body.innerHTML = "<main><h1>Downloader closed</h1><p class='sub'>You can close this tab. Open Gazette Downloader again whenever you need it.</p></main>"; }); };
 $("#form").addEventListener("submit", e => {
   e.preventDefault(); $("#err").textContent = "";

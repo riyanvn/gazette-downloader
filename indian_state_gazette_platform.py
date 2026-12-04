@@ -2965,10 +2965,175 @@ FAILURE_COUNTER: Dict[str, int] = {"count": 0}
 _failure_lock = threading.Lock()
 
 
-def note_failure() -> None:
-    """Called by adapters whenever a listed gazette could not be downloaded as a valid PDF."""
+# ---------------------------------------------------------------------------
+# Missing-gazette report. Anything the run knows exists but could not save goes to
+# missing_report.csv in the output folder, so the user can see it and fetch it by hand.
+# ---------------------------------------------------------------------------
+MISSING_REPORT_NAME = "missing_report.csv"
+MISSING_FIELDS = ["state", "run_from", "run_to", "gazette_date", "gazette", "problem", "link", "checked_at"]
+MISSING_ROWS: List[Dict[str, str]] = []
+CURRENT_RUN: Dict[str, str] = {"state": "", "folder": ""}
+_LOCAL_NAMES = {
+    "fname": ("fname", "filename", "name_override"),
+    "url": ("pdf_url", "pdf_link", "used", "url", "download_url", "u", "href"),
+    "date": ("issue_date", "row_date", "date_str", "d", "raw_date", "gazette_date"),
+    "ident": ("ident", "req_id", "gid", "number", "no"),
+}
+
+
+def note_missing(gazette: str, problem: str, link: str = "", gazette_date: str = "", fname: str = "") -> None:
+    with _failure_lock:
+        MISSING_ROWS.append(
+            {
+                "state": CURRENT_RUN["state"],
+                "gazette_date": gazette_date,
+                "gazette": gazette,
+                "problem": problem,
+                "link": link,
+                "_fname": fname,
+            }
+        )
+
+
+def note_failure(gazette: str = "", link: str = "", gazette_date: str = "") -> None:
+    """Called by adapters whenever a listed gazette could not be downloaded as a valid PDF.
+    Callers rarely pass details, so the file name, link and date are read from the caller's
+    local variables (fname, pdf_url, issue_date and the like) for the missing-gazette report."""
     with _failure_lock:
         FAILURE_COUNTER["count"] += 1
+    try:
+        loc = sys._getframe(1).f_locals
+    except Exception:
+        loc = {}
+
+    def pick(kind: str) -> str:
+        for k in _LOCAL_NAMES[kind]:
+            v = loc.get(k)
+            if v not in (None, "", b""):
+                return v.isoformat() if isinstance(v, (dt.date, dt.datetime)) else str(v)
+        return ""
+
+    fname = pick("fname")
+    link = link or pick("url")
+    if not link.startswith("http"):
+        link = ""
+    if not gazette_date:
+        for k in _LOCAL_NAMES["date"]:
+            v = loc.get(k)
+            if isinstance(v, (dt.date, dt.datetime)):
+                gazette_date = v.isoformat()[:10]
+                break
+            if isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\d.*|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}", v.strip()):
+                gazette_date = v.strip()[:10]
+                break
+    gazette = gazette or fname or pick("ident")
+    if gazette or link:
+        note_missing(gazette or link.rsplit("/", 1)[-1], "Listed on the official site, but the download failed",
+                     link, gazette_date[:10], fname)
+    else:
+        note_missing("(unknown)", "Part of the official site's list could not be read, so some gazettes in these dates may be missing")
+
+
+# Running gazette numbers in the saved file names, per state folder. A hole between two saved
+# numbers means a gazette exists that this run did not save. (series, number) groups.
+NUMBER_PATTERNS: Dict[str, "re.Pattern[str]"] = {
+    "Bihar": re.compile(r"_(?P<s>Extraordinary|Ordinary)_No(?P<n>\d+)\.pdf$"),
+    "Jharkhand": re.compile(r"_(?P<s>Extraordinary|Ordinary)_No(?P<n>\d+)\.pdf$"),
+    "DNH&DD": re.compile(r"_(?P<s>Extraordinary|Ordinary)_No(?P<n>\d+)\.pdf$"),
+    "Madhya Pradesh": re.compile(r"_(?P<s>Extraordinary|Ordinary)_No(?P<n>\d+)\.pdf$"),
+    "Mizoram": re.compile(r"_(?P<s>Extraordinary|Ordinary)_No(?P<n>\d+)_"),
+    "Manipur": re.compile(r"_(?P<s>EG|WG)_No(?P<n>\d+)\.pdf$"),
+    "Puducherry": re.compile(r"_(?P<s>Extraordinary|Ordinary)_(?:Part-[IVX]+_)?No(?P<n>\d+)"),
+    "Chandigarh": re.compile(r"_Gazette_No_(?P<n>\d+)\.pdf$"),
+    "HP": re.compile(r"_Rajpatra_No_(?P<n>\d+)\.pdf$"),
+    "J&K": re.compile(r"_Gazette_No\.(?P<n>\d+)_"),
+    "Kerala": re.compile(r"(?P<s>Extraordinary),_Number_(?P<n>\d+)"),
+    "Assam": re.compile(r"_(?P<s>Weekly|Extraordinary)_.*?no\._?(?P<n>\d+)", re.IGNORECASE),
+    "Tamil Nadu": re.compile(r"_(?P<s>Extraordinary|Ordinary)_(?P<n>\d+)_"),
+    "Chhattisgarh": re.compile(r"^IA_chhattisgarh\.(?P<s>eo)\.\d{4}-\d\d-\d\d\.(?P<n>\d+)\.pdf$"),
+}
+MAX_GAP = 25  # a bigger jump is a numbering restart (1 April, 1 January) or a separate series, not missing files
+
+
+def numbering_gaps(folder: str, out_root: Path, start_date: dt.date, end_date: dt.date, legislative_only: bool) -> None:
+    rx = NUMBER_PATTERNS.get(folder)
+    root = out_root / folder
+    if rx is None or not root.exists():
+        return
+    groups: Dict[Tuple[str, int], Dict[int, dt.date]] = {}
+    for pth in root.rglob("*.pdf"):
+        m = rx.search(pth.name)
+        dm = re.search(r"(\d{4})-(\d\d)-(\d\d)", pth.name)
+        if not m or not dm:
+            continue
+        try:
+            d = dt.date(int(dm.group(1)), int(dm.group(2)), int(dm.group(3)))
+        except ValueError:
+            continue
+        if not (start_date <= d <= end_date):
+            continue
+        raw = (m.groupdict().get("s") or "Gazette").lower()
+        series = {"eo": "Extraordinary", "eg": "Extraordinary", "wg": "Weekly"}.get(raw, raw.title())
+        groups.setdefault((series, d.year), {})[int(m.group("n"))] = d
+    why = ("Possible gap: no gazette with this number was saved, though numbers on both sides were. "
+           "Check the official site; it may be dated outside these dates or not be online"
+           + (", or be a private notice that 'Government notifications only' leaves out." if legislative_only else "."))
+    for (series, _yr), nums in sorted(groups.items()):
+        ordered = sorted(nums)
+        for a, b in zip(ordered, ordered[1:]):
+            # Some states do not number in date order; a hole between two numbers whose dates run
+            # backwards is almost always a gazette dated outside the chosen dates, so it is not flagged.
+            if 1 < b - a <= MAX_GAP and nums[a] <= nums[b]:
+                label = f"{series} No. {a + 1}" if b - a == 2 else f"{series} Nos. {a + 1} to {b - 1}"
+                note_missing(label, why, "", f"between {nums[a].isoformat()} and {nums[b].isoformat()}")
+
+
+def finish_missing_report(out_root: Path, folder: str, start_date: dt.date, end_date: dt.date) -> int:
+    """Drop entries whose file is now on disk (filled later by Internet Archive or the portal check),
+    merge this state's entries into missing_report.csv and print one [MISSING] line each. Returns the count."""
+    state = CURRENT_RUN["state"]
+    have = {p.name for p in (out_root / folder).rglob("*.pdf")} if (out_root / folder).exists() else set()
+    rows, seen = [], set()
+    for r in MISSING_ROWS:
+        if r["state"] != state or (r.get("_fname") and r["_fname"] in have):
+            continue
+        key = (r["gazette"], r["problem"], r["link"])
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(r)
+    stamp = dt.datetime.now().isoformat(timespec="seconds")
+    path = out_root / MISSING_REPORT_NAME
+    kept: List[Dict[str, str]] = []
+    if path.exists():
+        try:
+            with open(path, newline="", encoding="utf-8-sig") as f:
+                for old in csv.DictReader(f):
+                    # A rerun of the same state and dates replaces that state's earlier entries.
+                    if old.get("state") == state and old.get("run_from") == start_date.isoformat() and old.get("run_to") == end_date.isoformat():
+                        continue
+                    kept.append({k: old.get(k, "") for k in MISSING_FIELDS})
+        except Exception:
+            kept = []
+    for r in rows:
+        kept.append({"state": state, "run_from": start_date.isoformat(), "run_to": end_date.isoformat(),
+                     "gazette_date": r["gazette_date"], "gazette": r["gazette"], "problem": r["problem"],
+                     "link": r["link"], "checked_at": stamp})
+    try:
+        if kept:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.DictWriter(f, fieldnames=MISSING_FIELDS)
+                w.writeheader()
+                w.writerows(kept)
+        elif path.exists():
+            path.unlink()
+    except OSError as e:
+        print(f"  [WARN] Could not write {path}: {e}")
+    for r in rows:
+        print(f"  [MISSING] {state} | {r['gazette_date'] or 'date unknown'} | {r['gazette']} | {r['problem']}"
+              + (f" | {r['link']}" if r["link"] else ""))
+    print(f"  [MISSING COUNT] {state}: {len(rows)}")
+    return len(rows)
 
 
 # ============================================================================
@@ -4767,6 +4932,9 @@ def haryana_number_gaps(docs: List[Dict[str, str]]) -> None:
             seqs.setdefault(("Extraordinary" if m.group(3) else "Ordinary", m.group(2)), set()).add(int(m.group(1)))
     for (kind, yr), nums in sorted(seqs.items()):
         missing = sorted(set(range(min(nums), max(nums) + 1)) - nums)
+        for n in missing:
+            note_missing(f"{kind} No. {n} ({yr})",
+                         "Gazette number missing from the sequence on Internet Archive; the official site could not be checked")
         print(f"  [IA CHECK] Haryana {kind} {yr}: gazette numbers {min(nums)}-{max(nums)} present"
               + (f"; MISSING in Internet Archive: {', '.join(map(str, missing[:30]))}" if missing else "; no gaps."))
 
@@ -5569,6 +5737,9 @@ def ia_number_gaps(state_key: str, docs: List[Dict[str, str]]) -> None:
         seqs.setdefault((kind, year), set()).add(int(nm.group(1)))
     for (kind, yr), nums in sorted(seqs.items()):
         missing = sorted(set(range(min(nums), max(nums) + 1)) - nums)
+        for n in missing:
+            note_missing(f"{kind} No. {n} ({yr})",
+                         "Gazette number missing from the sequence on Internet Archive; the official site could not be checked")
         print(f"  [IA CHECK] {state_key} {kind} {yr}: gazette numbers {min(nums)}-{max(nums)} present"
               + (f"; MISSING in Internet Archive: {', '.join(map(str, missing[:30]))}" if missing else "; no gaps."))
 
@@ -6165,9 +6336,10 @@ def verify_against_portal(
         f"filled from portal {len(new_rows)} | still missing {len(unresolved)} | "
         f"Internet Archive files not on the portal list {summary['extras']}."
     )
-    if unresolved:
-        for u in unresolved[:15]:
-            print(f"    [MISSING] {u['issue_date']} {u.get('series', '')} {u.get('dept', '')} -> {u['url']}")
+    for u in unresolved:
+        note_missing(str(u.get("fname") or u.get("key")),
+                     "Listed on the official site, but it could not be downloaded from there or from Internet Archive",
+                     str(u.get("url", "")), str(u.get("issue_date", "")), str(u.get("fname", "")))
     print(f"  [VERIFY] Full report: {report}")
     return summary, new_rows
 
@@ -6380,7 +6552,10 @@ def main() -> None:
             continue
 
         FAILURE_COUNTER["count"] = 0
+        CURRENT_RUN["state"] = prof.name
+        state_folder = IA_SOURCES[prof.key][1] if prof.key in IA_SOURCES else prof.name
         crashed = ""
+        ia_covers_all = False
         portal_start = start_date
         ia_first_done = False
         used_ia = False
@@ -6397,27 +6572,26 @@ def main() -> None:
                 portal_start = (latest + dt.timedelta(days=1)) if latest else start_date
                 if portal_start > end_date:
                     print(f"  [IA FIRST] Internet Archive covers the whole range (latest item {latest}); portal not needed.")
-                    if not args.no_verify:
-                        vsum, vrows = verify_against_portal(prof.key, start_date, end_date, out_root, legislative_only)
-                        append_metadata_csv(csv_index_path, vrows)
-                        total_downloaded += len(vrows)
-                    continue
-                print(f"  [IA FIRST] Internet Archive's latest item is {latest}; portal covers {portal_start} -> {end_date}.")
+                    ia_covers_all = True
+                else:
+                    print(f"  [IA FIRST] Internet Archive's latest item is {latest}; portal covers {portal_start} -> {end_date}.")
             else:
                 print("  [IA FIRST] Internet Archive gave nothing for this range; using the portal for the full range.")
-        try:
-            records = dispatch_scraper(
-                prof,
-                start_date=portal_start,
-                end_date=end_date,
-                out_root=out_root,
-                legislative_only=legislative_only,
-                headless=not args.visible,
-            )
-        except Exception as e:
-            crashed = f"{type(e).__name__}: {e}"
-            print(f"\n  [ERROR] {prof.name} adapter crashed: {crashed}")
-            records = []
+        records: List[Dict[str, str]] = []
+        if not ia_covers_all:
+            try:
+                records = dispatch_scraper(
+                    prof,
+                    start_date=portal_start,
+                    end_date=end_date,
+                    out_root=out_root,
+                    legislative_only=legislative_only,
+                    headless=not args.visible,
+                )
+            except Exception as e:
+                crashed = f"{type(e).__name__}: {e}"
+                print(f"\n  [ERROR] {prof.name} adapter crashed: {crashed}")
+                records = []
         append_metadata_csv(csv_index_path, records)
         total_downloaded += len(records)
 
@@ -6430,10 +6604,27 @@ def main() -> None:
             total_downloaded += len(ia_records)
             used_ia = True
 
+        verified = False
         if used_ia and not args.no_verify:
             vsum, vrows = verify_against_portal(prof.key, start_date, end_date, out_root, legislative_only)
             append_metadata_csv(csv_index_path, vrows)
             total_downloaded += len(vrows)
+            verified = bool(vsum.get("checked"))
+        if used_ia:
+            # Internet Archive copies are saved under their own names, so an earlier failure may now be
+            # covered. A portal check replaces those entries with its own list of what is still missing.
+            failed_msg = "Listed on the official site, but the download failed"
+            for r in list(MISSING_ROWS):
+                if r["state"] == prof.name and r["problem"] == failed_msg:
+                    if verified:
+                        MISSING_ROWS.remove(r)
+                    else:
+                        r["problem"] = failed_msg + "; Internet Archive was also tried, so check whether a copy came from there"
+
+        if crashed:
+            note_missing("(whole state)", f"The downloader hit an error on this site ({crashed[:150]}); this state may be incomplete")
+        numbering_gaps(state_folder, out_root, start_date, end_date, legislative_only)
+        finish_missing_report(out_root, state_folder, start_date, end_date)
 
     if not args.inspect_only:
         print(f"\n{'=' * 72}")
