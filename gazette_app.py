@@ -79,7 +79,11 @@ def load_states() -> List[Dict[str, str]]:
             note = "Official portal unavailable; copies come from Internet Archive."
         out.append({"key": prof.key, "name": prof.name, "archive": prof.key in ia_first,
                     "chrome": prof.key in NEEDS_CHROME, "note": note})
-    return sorted(out, key=lambda s: s["name"])
+    for s in out:
+        if s["key"] == "central" and not s["note"]:
+            s["note"] = "The central gazette (Union ministries). Large: dozens of notifications a day."
+    # The Gazette of India goes first, ahead of the states and UTs.
+    return sorted(out, key=lambda s: (s["key"] != "central", s["name"]))
 
 
 # ---------------------------------------------------------------------------

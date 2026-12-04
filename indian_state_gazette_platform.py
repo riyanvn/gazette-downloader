@@ -635,6 +635,13 @@ PORTAL_REGISTRY: Dict[str, PortalProfile] = {
         date_format_expected="YYYY-MM-DD (Internet Archive)", requires_captcha=False, requires_legacy_tls=False,
         notes="Default mode drops the category 'Affidavit' (private notices filed through the District Judge).",
     ),
+    "36": PortalProfile(
+        key="central", name="Gazette of India", portal_url="https://egazette.gov.in/SearchMenu.aspx",
+        archetype="Central eGazette (NIC ASP.NET): Search menu -> category search (Extraordinary / Weekly), one day a query",
+        engine="requests + BeautifulSoup; PDFs from /WriteReadData/<year>/<serial>.pdf; Internet Archive fallback",
+        date_format_expected="dd-MMM-yyyy", requires_captcha=False, requires_legacy_tls=False,
+        notes="The central gazette. Default mode drops Part IV (private notices: change of name, religion, gender).",
+    ),
 }
 
 
@@ -4909,6 +4916,7 @@ def _ia_subject(desc_plain: str) -> str:
 IA_DESC_PRIVATE_REGEX: Dict[str, "re.Pattern[str]"] = {
     "haryana": re.compile(r"\bchange\s+(?:of|in)\s+(?:names?|surnames?|religion|gender|date\s+of\s+birth)\b|\bname\s+change\b", re.IGNORECASE),
     "andhrapradesh": AP_PRIVATE_REGEX,
+    "central": re.compile(r"\bchange\s+(?:of|in)\s+(?:names?|surnames?|religion|gender|sex|date\s+of\s+birth)\b|\bname\s+change\b", re.IGNORECASE),
 }
 
 
@@ -5324,6 +5332,178 @@ def scrape_delhi(start_date: dt.date, end_date: dt.date, out_root: Path, legisla
 
 
 IA_DESC_PRIVATE_REGEX["telangana"] = TG_PRIVATE_REGEX
+
+
+# ---------------------------------------------------------------------------
+# Gazette of India (egazette.gov.in): the central gazette. Same NIC software and the same
+# SearchCategory.aspx page as Delhi, entered from the main Search menu instead of the Delhi page.
+# ---------------------------------------------------------------------------
+CENTRAL_BASE = DELHI_BASE
+CENTRAL_FOLDER = "Gazette of India"
+CENTRAL_ID_REGEX = re.compile(r"CG-([A-Z]{2})-([EW])-(\d{2})(\d{2})(\d{4})-(\d+)")
+# Part IV of the weekly gazette is advertisements and notices by private individuals and bodies:
+# almost all of it is change of name, religion or gender.
+CENTRAL_PRIVATE_PART_REGEX = re.compile(r"Part\s*[-:]?\s*IV\b", re.IGNORECASE)
+CENTRAL_SEARCHMENU_SKIP = {"btnGazetteID", "btnContentID", "btnMinistry", "btnBill", "btnNotification",
+                           "btnPublish", "btneSearch", "btnStandard", "btn_Reforms", "btnHindi"}
+
+
+def _central_open_search(session: requests.Session) -> Tuple[str, str]:
+    """home -> 'Search Gazette' (postback sgzt) -> SearchMenu.aspx -> category search -> SearchCategory.aspx.
+    Steps follow the Indian Kanoon egazette scraper (srcs/central.py), which feeds Internet Archive daily."""
+    home = session.get(CENTRAL_BASE, timeout=60)
+    home_html = home.content.decode("utf-8", errors="replace")
+    menu_url = urljoin(home.url, "SearchMenu.aspx")
+    menu = session.get(menu_url, headers={"Referer": home.url}, timeout=60)
+    menu_html = menu.content.decode("utf-8", errors="replace")
+    if "SearchMenu" not in menu.url or "<form" not in menu_html:
+        _a, fields = _aspnet_fields(home_html)
+        fields = _set_fields(fields, __EVENTTARGET="sgzt", ddlkeyword="Select Keyword")  # type: ignore[arg-type]
+        menu = session.post(home.url, data=fields, headers={"Referer": home.url}, timeout=60)
+        menu_html = menu.content.decode("utf-8", errors="replace")
+    _a, fields = _aspnet_fields(menu_html)
+    form = BeautifulSoup(menu_html, "lxml").find("form")
+    buttons = [b for b in (form.find_all("input", attrs={"type": "submit"}) if form else [])
+               if b.get("name") and b["name"] not in CENTRAL_SEARCHMENU_SKIP]
+    cat_btn = next((b for b in buttons if re.search(r"categor|type", (b.get("name", "") + b.get("value", "")), re.I)),
+                   buttons[0] if buttons else None)
+    if cat_btn is None:
+        raise RuntimeError("no category-search button on SearchMenu.aspx")
+    sc = session.post(menu.url, data=fields + [(cat_btn["name"], cat_btn.get("value", ""))],
+                      headers={"Referer": menu.url}, timeout=60)
+    sc_html = sc.content.decode("utf-8", errors="replace")
+    if "ddlGazetteCategory" not in sc_html:
+        sc = session.get(urljoin(menu.url, "SearchCategory.aspx"), headers={"Referer": menu.url}, timeout=60)
+        sc_html = sc.content.decode("utf-8", errors="replace")
+    return sc_html, sc.url
+
+
+def central_listing(
+    start_date: dt.date,
+    end_date: dt.date,
+    legislative_only: bool = True,
+    session: Optional[requests.Session] = None,
+) -> Tuple[List[Dict[str, object]], int, int]:
+    """
+    Gazette of India, Extraordinary and Weekly, from egazette.gov.in. SearchCategory.aspx: Gazette Category
+    (a postback), dates From/To as dd-MMM-yyyy, image button ImgSubmitDetails; result grid gvGazetteList, 15 rows
+    a page (pager Page$N) with ministry, department, subject, Part & Section, issue date and the Gazette ID
+    CG-DL-<E|W>-<ddmmyyyy of publishing>-<serial>. The PDF is /WriteReadData/<publish year>/<serial>.pdf, the same
+    file Internet Archive keeps as in.gazette.central.<e|w>.<date>.<serial>. The gazette is large (dozens of
+    Extraordinary notifications a day), so each search covers one day.
+    Default mode drops Part IV (private notices: change of name, religion, gender) and private subjects.
+    """
+    if session is None:
+        session = build_http_session(referer=CENTRAL_BASE)
+    _mount_os_trust(session, CENTRAL_BASE)
+    items: List[Dict[str, object]] = []
+    skipped_private = failures = 0
+    try:
+        page_html, page_url = _central_open_search(session)
+        if "ddlGazetteCategory" not in page_html:
+            title = BeautifulSoup(page_html, "lxml").title
+            raise RuntimeError(f"category search did not open (page: {title.get_text(strip=True) if title else page_url})")
+    except Exception as e:
+        print(f"  [Gazette of India] could not open the search page: {e}")
+        return [], 0, 1
+    target = urljoin(page_url, "SearchCategory.aspx")
+    soup0 = BeautifulSoup(page_html, "lxml")
+    imgs = [i.get("name", "") for i in soup0.find_all("input", attrs={"type": "image"})]
+    submit = "ImgSubmitDetails" if "ImgSubmitDetails" in imgs else next((n for n in imgs if n.startswith("ImgSubmitDetails")), "ImgSubmitDetails")
+    sel = soup0.find("select", attrs={"name": "ddlGazetteCategory"})
+    options = [(o.get("value", o.get_text(strip=True)), o.get_text(" ", strip=True)) for o in (sel.find_all("option") if sel else [])]
+
+    def opt(pattern: str, fallback: str) -> str:
+        return next((v for v, t in options if re.search(pattern, t, re.I)), fallback)
+
+    cats = (("Extraordinary", opt(r"extra", "Extra Ordinary")), ("Weekly", opt(r"weekly", "Weekly")))
+    day = start_date
+    while day <= end_date:
+        stamp = day.strftime("%d-%b-%Y")
+        for cat_label, category in cats:
+            _a, fields = _aspnet_fields(page_html)
+            cat_html, _s = _http_text(session, target, method="post",
+                                      data=_set_fields(fields, __EVENTTARGET="ddlGazetteCategory", ddlGazetteCategory=category),  # type: ignore[arg-type]
+                                      headers={"Referer": target})
+            if not cat_html:
+                failures += 1
+                continue
+            _a, fields = _aspnet_fields(cat_html)
+            res_html, _s = _http_text(
+                session, target, method="post",
+                data=_set_fields(fields, __EVENTTARGET="", ddlGazetteCategory=category, txtDateFrom=stamp, txtDateTo=stamp)  # type: ignore[arg-type]
+                + [(f"{submit}.x", "5"), (f"{submit}.y", "5")],
+                headers={"Referer": target},
+            )
+            if not res_html:
+                failures += 1
+                continue
+            visited = {1}
+            while True:
+                soup = BeautifulSoup(res_html, "lxml")
+                grid = soup.find("table", id="gvGazetteList")
+                for tr in (grid.find_all("tr") if grid else []):
+                    def lbl(key: str) -> str:
+                        el = tr.find(id=re.compile(rf"gvGazetteList_{key}_\d+$"))
+                        return el.get_text(" ", strip=True) if el else ""
+                    gm = CENTRAL_ID_REGEX.search(lbl("lbl_UGID") or tr.get_text(" ", strip=True))
+                    d = extract_date_from_text(lbl("lbl_IssueDate")) or day
+                    if not gm or not (start_date <= d <= end_date):
+                        continue
+                    subject = lbl("lbl_Subject")
+                    part_text = lbl("lbl_PartSection")
+                    if legislative_only and (CENTRAL_PRIVATE_PART_REGEX.search(part_text) or not is_general_legislative_entry(subject)):
+                        skipped_private += 1
+                        continue
+                    serial, pub_year = gm.group(6), gm.group(5)
+                    kind = "Extraordinary" if gm.group(2) == "E" else "Weekly"
+                    part = re.sub(r"[^0-9A-Za-z]+", "", part_text) or "NA"
+                    iso = d.isoformat()
+                    alt_years = [str(y) for y in (d.year, int(pub_year) - 1, int(pub_year) + 1) if str(y) != pub_year]
+                    items.append(
+                        {
+                            "series": kind,
+                            "issue_date": d,
+                            "label": f"{part_text} | {subject}"[:80],
+                            "dept": (lbl("lbl_Ministry") or lbl("lbl_Department"))[:60],
+                            "url": f"{CENTRAL_BASE}WriteReadData/{pub_year}/{serial}.pdf",
+                            "alt_urls": [f"{CENTRAL_BASE}WriteReadData/{y}/{serial}.pdf" for y in dict.fromkeys(alt_years)],
+                            "fname": safe_filename(f"{iso}_GoI_{kind}_{part}_{serial}"),
+                            "key": f"{iso}-{serial}",
+                            "match": rf"(?:_GoI_[A-Za-z]+_[0-9A-Za-z]+_{serial}|central\.[ew]\.\d{{4}}-\d\d-\d\d\.{serial})(?![0-9])",
+                        }
+                    )
+                if grid is None and day == start_date:
+                    print(f"  [Gazette of India] no result table for {cat_label} {stamp} (no gazettes that day, or the page changed).")
+                pages = sorted({int(x) for tup in re.findall(r"__doPostBack\(&#39;gvGazetteList&#39;,&#39;Page\$(\d+)|__doPostBack\('gvGazetteList','Page\$(\d+)", res_html) for x in tup if x})
+                nxt = next((p for p in pages if p not in visited and p > max(visited)), None)
+                if nxt is None:
+                    break
+                visited.add(nxt)
+                _a, pf = _aspnet_fields(res_html)
+                res_html, _s = _http_text(session, target, method="post",
+                                          data=_set_fields(pf, __EVENTTARGET="gvGazetteList", __EVENTARGUMENT=f"Page${nxt}",
+                                                           ddlGazetteCategory=category, txtDateFrom=stamp, txtDateTo=stamp),  # type: ignore[arg-type]
+                                          headers={"Referer": target})
+                if not res_html:
+                    failures += 1
+                    break
+                time.sleep(0.2)
+            page_html = res_html or page_html
+        print(f"  [Gazette of India] {day}: {len(items)} listed so far")
+        day += dt.timedelta(days=1)
+    items.sort(key=lambda it: (it["issue_date"], str(it["fname"])))  # type: ignore[arg-type,return-value]
+    unique = _dedupe_fnames(items)
+    print(f"\n  [Gazette of India] {len(unique)} file(s) listed for {start_date} -> {end_date}; {skipped_private} private item(s) skipped.")
+    return unique, skipped_private, failures
+
+
+def scrape_central(start_date: dt.date, end_date: dt.date, out_root: Path, legislative_only: bool = True) -> List[Dict[str, str]]:
+    session = build_http_session(referer=CENTRAL_BASE)
+    items, _priv, failures = central_listing(start_date, end_date, legislative_only, session)
+    for _ in range(failures):
+        note_failure()
+    return download_listed_items(CENTRAL_FOLDER, items, out_root, session)
 
 
 # ============================================================================
@@ -5790,6 +5970,7 @@ IA_SOURCES: Dict[str, Tuple[Tuple[str, ...], str]] = {
     "manipur": (("in.gazette.manipur.",), "Manipur"),
     "mizoram": (("in.gazette.mizoram.",), "Mizoram"),  # Internet Archive's Mizoram items stop in January 2024
     "delhi": (("in.gazette.delhi.",), "Delhi"),
+    "central": (("in.gazette.central.",), "Gazette of India"),
     "odisha": (("in.gazette.odisha_egaz.",), "Odisha"),
     "jharkhand": (("in.gazette.jharkhand.",), "Jharkhand"),
     "andaman": (("in.gazette.andaman.",), "Andaman & Nicobar"),  # Internet Archive's items stop in 2018
@@ -6196,6 +6377,7 @@ PORTAL_LISTERS = {
     "manipur": manipur_listing,
     "mizoram": mizoram_listing,
     "delhi": delhi_listing,
+    "central": central_listing,
     "odisha": odisha_listing,
     "jharkhand": jharkhand_listing,
     "andaman": andaman_listing,
@@ -6416,6 +6598,8 @@ def dispatch_scraper(
         return scrape_mizoram(start_date, end_date, out_root, legislative_only=legislative_only)
     if profile.key == "delhi":
         return scrape_delhi(start_date, end_date, out_root, legislative_only=legislative_only)
+    if profile.key == "central":
+        return scrape_central(start_date, end_date, out_root, legislative_only=legislative_only)
     if profile.key == "odisha":
         return scrape_odisha(start_date, end_date, out_root, legislative_only=legislative_only)
     if profile.key == "jharkhand":
