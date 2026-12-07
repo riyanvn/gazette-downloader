@@ -1,0 +1,15 @@
+name: reach-test
+on:
+  push:
+    branches: [reach-test]
+jobs:
+  reach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Try each portal
+        run: |
+          while read key url; do
+            r=$(curl -sk -o /dev/null -m 40 -A "Mozilla/5.0" -w "%{http_code} %{time_total}s" "$url" 2>&1 || echo "FAIL")
+            echo "$key | $r | $url"
+          done < .github/reach_urls.txt
